@@ -2251,3 +2251,72 @@ def test_reconcile_does_not_rerun_comparator_on_unchanged_rejected_solution(pf_d
     capped = store.get_latest_campaign("cmp-loop", db_path=pf_db)
     assert capped["status"] == "paused"
     assert "errored 2 times" in capped["last_error"]
+
+
+def test_lsp_sync_document_serializes_same_uri_and_preserves_diagnostics():
+    """Concurrent sync_document on the same file never returns clean for broken code or reorders didOpen/didChange."""
+    import threading
+    import types
+
+    api = _load_api_module()
+    lsp = api._mod("lean_lsp")
+
+    sess = object.__new__(lsp.LeanLspSession)
+    sess.workspace_path = "/tmp/ws"
+    sess.last_used = 0.0
+    sess._state_lock = threading.Lock()
+    sess._write_lock = threading.Lock()
+    sess._docs = {}
+    sess._closed = False
+    sess._proc = types.SimpleNamespace(poll=lambda: None)
+
+    sent_order: list[tuple[str, int]] = []
+    v1_started = threading.Event()
+    v1_release = threading.Event()
+
+    def fake_send(payload):
+        sent_order.append((payload["method"], payload["params"]["textDocument"]["version"]))
+
+    def fake_request(method, params, timeout=30.0):
+        v = params["version"]
+        if v == 1:
+            v1_started.set()
+            v1_release.wait(timeout=2.0)
+            with sess._state_lock:
+                sess._docs[params["uri"]].diagnostics = [{"severity": 1, "message": "type mismatch"}]
+        else:
+            with sess._state_lock:
+                sess._docs[params["uri"]].diagnostics = []
+        return {"result": None}
+
+    sess._send = fake_send
+    sess._request = fake_request
+
+    out1: dict = {}
+    out2: dict = {}
+
+    def run_t1():
+        out1["res"] = sess.check_code("src/Main.lean", "theorem broken : False := trivial")
+
+    def run_t2():
+        out2["res"] = sess.check_code("src/Main.lean", "theorem ok : True := trivial")
+
+    t1 = threading.Thread(target=run_t1)
+    t1.start()
+    assert v1_started.wait(timeout=2.0)
+
+    t2 = threading.Thread(target=run_t2)
+    t2.start()
+    # Give t2 time to attempt entering sync_document while t1 is mid-wait.
+    threading.Event().wait(0.05)
+    assert sent_order == [("textDocument/didOpen", 1)]
+
+    v1_release.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+
+    assert sent_order == [("textDocument/didOpen", 1), ("textDocument/didChange", 2)]
+    assert out1["res"]["ok"] is False
+    assert out1["res"]["error_count"] == 1
+    assert out2["res"]["ok"] is True
+    assert out2["res"]["error_count"] == 0

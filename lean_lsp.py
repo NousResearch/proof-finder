@@ -39,7 +39,8 @@ class _DocState:
     text: str = ""
     diagnostics: list[dict[str, Any]] = field(default_factory=list)
     done_event: threading.Event = field(default_factory=threading.Event)
-    has_ever_completed: bool = False
+    completed_version: int = 0
+    sync_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class LeanLspSession:
@@ -211,64 +212,75 @@ class LeanLspSession:
         uri = self._uri_for(rel_path)
         with self._state_lock:
             doc = self._docs.get(uri)
-            if doc is not None and doc.text == text and doc.has_ever_completed:
-                elapsed_ms = int((time.monotonic() - t0) * 1000)
-                return uri, list(doc.diagnostics), elapsed_ms
             if doc is None:
-                doc = _DocState(version=1, text=text)
+                doc = _DocState()
                 self._docs[uri] = doc
-                is_new = True
-                version = 1
-            else:
-                doc.version += 1
+
+        # Serialize open/change/wait per document URI so concurrent calls on the same file
+        # never send didChange before didOpen or cross-contaminate diagnostics/cache state,
+        # while checks on distinct files remain parallel.
+        with doc.sync_lock:
+            with self._state_lock:
+                if doc.version > 0 and doc.text == text and doc.completed_version == doc.version:
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    return uri, list(doc.diagnostics), elapsed_ms
+                is_new = doc.version == 0
+                version = doc.version + 1
+                doc.version = version
                 doc.text = text
                 doc.diagnostics = []
-                is_new = False
-                version = doc.version
 
-        if is_new:
-            self._send(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "textDocument/didOpen",
-                    "params": {
-                        "textDocument": {
-                            "uri": uri,
-                            "languageId": "lean4",
-                            "version": version,
-                            "text": text,
+            try:
+                if is_new:
+                    self._send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/didOpen",
+                            "params": {
+                                "textDocument": {
+                                    "uri": uri,
+                                    "languageId": "lean4",
+                                    "version": version,
+                                    "text": text,
+                                }
+                            },
                         }
-                    },
-                }
-            )
-        else:
-            self._send(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "textDocument/didChange",
-                    "params": {
-                        "textDocument": {"uri": uri, "version": version},
-                        "contentChanges": [{"text": text}],
-                    },
-                }
-            )
+                    )
+                else:
+                    self._send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/didChange",
+                            "params": {
+                                "textDocument": {"uri": uri, "version": version},
+                                "contentChanges": [{"text": text}],
+                            },
+                        }
+                    )
+            except Exception:
+                if is_new:
+                    with self._state_lock:
+                        doc.version = 0
+                        doc.text = ""
+                raise
 
-        try:
-            self._request(
-                "textDocument/waitForDiagnostics",
-                {"uri": uri, "version": version},
-                timeout=timeout,
-            )
-        except concurrent.futures.TimeoutError as exc:
-            raise TimeoutError(f"Lean LSP elaboration timed out after {timeout:.0f}s for {rel_path}") from exc
+            try:
+                self._request(
+                    "textDocument/waitForDiagnostics",
+                    {"uri": uri, "version": version},
+                    timeout=timeout,
+                )
+            except concurrent.futures.TimeoutError as exc:
+                raise TimeoutError(f"Lean LSP elaboration timed out after {timeout:.0f}s for {rel_path}") from exc
 
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        if not self.alive:
-            raise RuntimeError(f"Lean LSP server exited while checking {rel_path}")
-        with self._state_lock:
-            doc.has_ever_completed = True
-            diags = list(doc.diagnostics)
-        return uri, diags, elapsed_ms
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            if not self.alive:
+                raise RuntimeError(f"Lean LSP server exited while checking {rel_path}")
+            with self._state_lock:
+                if doc.version == version:
+                    doc.completed_version = version
+                diags = list(doc.diagnostics)
+            return uri, diags, elapsed_ms
 
     def check_code(self, rel_path: str, text: str, timeout: float = 90.0) -> dict[str, Any]:
         uri, raw_diags, elapsed_ms = self.sync_document(rel_path, text, timeout=timeout)
@@ -327,13 +339,11 @@ class LeanLspSession:
         else:
             uri = self._uri_for(rel_path)
             with self._state_lock:
-                if uri not in self._docs:
-                    disk_text = self.runner.read_text(f"{self.workspace_path}/{_clean_rel_path(rel_path)}")
-                    need_open = disk_text
-                else:
-                    need_open = None
-            if need_open is not None:
-                uri, _, _ = self.sync_document(rel_path, need_open, timeout=max(timeout, 60.0))
+                doc = self._docs.get(uri)
+                need_open = doc is None or doc.version == 0
+            if need_open:
+                disk_text = self.runner.read_text(f"{self.workspace_path}/{_clean_rel_path(rel_path)}")
+                uri, _, _ = self.sync_document(rel_path, disk_text, timeout=max(timeout, 60.0))
 
         pos = {"line": max(0, int(line) - 1), "character": max(0, int(character) - 1)}
         params = {"textDocument": {"uri": uri}, "position": pos}
