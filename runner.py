@@ -466,11 +466,20 @@ done
 lean_v="$(lean --version 2>/dev/null | head -1 || true)"
 lake_v="$(lake --version 2>/dev/null | head -1 || true)"
 bwrap_p="$(command -v bwrap 2>/dev/null || true)"
+bwrap_ok="0"
+bwrap_err=""
+if [ -n "$bwrap_p" ]; then
+  if bwrap_out="$(bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --unshare-net --die-with-parent --chdir /tmp -- /bin/sh -c : </dev/null 2>&1)"; then
+    bwrap_ok="1"
+  else
+    bwrap_err="$(printf '%s' "$bwrap_out" | tr '\r\n' '  ' | sed 's/  */ /g; s/^ //; s/ $//' | head -c 240)"
+  fi
+fi
 rg_p="$(command -v rg 2>/dev/null || true)"
 tc="$(lean --print-prefix 2>/dev/null || true)"
 nanoda_ok="0"
 [ -n "$tc" ] && [ -x "$tc/bin/nanoda_bin" ] && nanoda_ok="1"
-printf 'lean=%s\nlake=%s\nbwrap=%s\nrg=%s\nnanoda=%s\nhome=%s\n' "$lean_v" "$lake_v" "$bwrap_p" "$rg_p" "$nanoda_ok" "$HOME"
+printf 'lean=%s\nlake=%s\nbwrap=%s\nbwrap_ok=%s\nbwrap_err=%s\nrg=%s\nnanoda=%s\nhome=%s\n' "$lean_v" "$lake_v" "$bwrap_p" "$bwrap_ok" "$bwrap_err" "$rg_p" "$nanoda_ok" "$HOME"
 """
         try:
             rc, out, err = self.run_bash(script, timeout=30)
@@ -514,6 +523,9 @@ printf 'lean=%s\nlake=%s\nbwrap=%s\nrg=%s\nnanoda=%s\nhome=%s\n' "$lean_v" "$lak
         elif not template_ready:
             err_msg = "Mathlib base template not initialized yet. Run Setup Mathlib in Proofs."
 
+        bwrap_usable = (info.get("bwrap_ok") == "1") if "bwrap_ok" in info else bool(info.get("bwrap"))
+        bwrap_error = "" if bwrap_usable else info.get("bwrap_err", "")
+
         payload: dict[str, Any] = {
             "ready": ready,
             "toolchain_ready": toolchain_ok,
@@ -522,7 +534,8 @@ printf 'lean=%s\nlake=%s\nbwrap=%s\nrg=%s\nnanoda=%s\nhome=%s\n' "$lean_v" "$lak
             "wsl_distro": self.config.wsl_distro if self.mode == "wsl" else "",
             "lean_version": lean_ver,
             "lake_version": info.get("lake", ""),
-            "bwrap": bool(info.get("bwrap")),
+            "bwrap": bwrap_usable,
+            "bwrap_error": bwrap_error,
             "nanoda": nanoda_ok,
             "ripgrep": bool(info.get("rg")),
             "setup": setup,
@@ -564,7 +577,21 @@ fi
 # own packages, breaking compiled extensions (wrong ABI) and making pip treat
 # host packages as already installed.
 unset PYTHONPATH PYTHONHOME
+use_bwrap=0
 if command -v bwrap >/dev/null 2>&1; then
+  if bwrap \
+    --ro-bind / / \
+    --dev /dev \
+    --proc /proc \
+    --tmpfs /tmp \
+    --unshare-net \
+    --die-with-parent \
+    --chdir /tmp \
+    -- /bin/sh -c : </dev/null >/dev/null 2>&1; then
+    use_bwrap=1
+  fi
+fi
+if [ "$use_bwrap" -eq 1 ]; then
   printf '__PF_SANDBOX=bwrap\n' >&2
   exec bwrap \
     --ro-bind / / \

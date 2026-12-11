@@ -3,6 +3,15 @@
 from __future__ import annotations
 
 import importlib
+import os
+import stat
+
+
+def _write_fake_bwrap(bin_dir, body: str) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    p = bin_dir / "bwrap"
+    p.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 def test_math_python_ignores_host_pythonpath(tmp_path, monkeypatch, pf_pkg):
@@ -36,3 +45,62 @@ def test_math_python_ignores_host_pythonpath(tmp_path, monkeypatch, pf_pkg):
     assert result["ok"] is True, result
     assert "pythonpath=None" in result["stdout"]
     assert "shadow=blocked" in result["stdout"]
+
+
+def test_probe_environment_detects_unusable_bwrap(tmp_path, monkeypatch, pf_pkg):
+    """probe_environment must report bwrap=False and surface bwrap_error when userns fails."""
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+
+    fake_bin = tmp_path / "bin"
+    _write_fake_bwrap(
+        fake_bin,
+        'echo "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted" >&2\nexit 1',
+    )
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    runner = runner_mod.LeanRunner(
+        runner_mod.RunnerConfig(mode="local", workspaces_root=str(tmp_path / "ws"))
+    )
+    env = runner.probe_environment()
+
+    assert env["bwrap"] is False
+    assert "RTM_NEWADDR" in env["bwrap_error"]
+
+
+def test_probe_environment_reports_working_bwrap(tmp_path, monkeypatch, pf_pkg):
+    """probe_environment reports bwrap=True with empty bwrap_error when namespace probe passes."""
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+
+    fake_bin = tmp_path / "bin"
+    _write_fake_bwrap(fake_bin, "exit 0")
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    runner = runner_mod.LeanRunner(
+        runner_mod.RunnerConfig(mode="local", workspaces_root=str(tmp_path / "ws"))
+    )
+    env = runner.probe_environment()
+
+    assert env["bwrap"] is True
+    assert env["bwrap_error"] == ""
+
+
+def test_math_python_falls_back_when_bwrap_cannot_create_namespace(tmp_path, monkeypatch, pf_pkg):
+    """When bwrap is installed but blocked by AppArmor/seccomp, math_python falls back cleanly."""
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+
+    fake_bin = tmp_path / "bin"
+    _write_fake_bwrap(
+        fake_bin,
+        'echo "bwrap: No permissions to create new namespace" >&2\nexit 1',
+    )
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    runner = runner_mod.LeanRunner(
+        runner_mod.RunnerConfig(mode="local", workspaces_root=str(tmp_path / "ws"))
+    )
+    result = runner.run_math_python("print('answer=' + str(6 * 7))\n", timeout=30)
+
+    assert result["ok"] is True, result
+    assert result["sandbox"] == "subprocess"
+    assert "answer=42" in result["stdout"]
+    assert "No permissions" not in result["stderr"]

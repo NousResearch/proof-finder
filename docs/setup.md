@@ -17,6 +17,38 @@ sudo apt-get update && sudo apt-get install -y ripgrep bubblewrap poppler-utils
 For Phase C paper compilation, install [`tectonic`](https://tectonic-typesetting.github.io/) (or
 `texlive` with `pdflatex`).
 
+### Docker containers & Ubuntu 24.04 AppArmor (`bwrap`)
+
+`math_python` automatically falls back to a temporary-directory subprocess if `bwrap` is absent or
+cannot create namespaces, but `lake comparator` (`proof_verify`) requires a working `bwrap` sandbox.
+
+When running Hermes inside a hardened Docker container on Ubuntu 24.04+
+(`kernel.apparmor_restrict_unprivileged_userns = 1`), `bwrap` can fail even when installed:
+
+- `bwrap: No permissions to create new namespace` — Docker's default seccomp profile blocks
+  unprivileged `unshare(CLONE_NEWUSER)`.
+- `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` — Ubuntu 24.04 AppArmor
+  transitions `unconfined` user-namespace creation into the restrictive `unprivileged_userns`
+  profile.
+
+To enable `bwrap` for a single container without disabling AppArmor host-wide:
+
+1. Create a dedicated AppArmor profile on the host (e.g. `/etc/apparmor.d/hermes-agent-userns`)
+   that grants `userns,` while keeping standard container `/proc` and `/sys` write restrictions,
+   and load it with `sudo apparmor_parser -r /etc/apparmor.d/hermes-agent-userns`.
+2. Assign that profile and relax seccomp on the Hermes container (keeping `cap_drop: [ALL]` and
+   `no-new-privileges:true`):
+
+```yaml
+security_opt:
+  - no-new-privileges:true
+  - apparmor=hermes-agent-userns
+  - seccomp=unconfined
+```
+
+You can verify `bwrap` inside the runner with `proof_status(include_environment=true)` — `bwrap`
+reports `true` only when namespace creation succeeds (otherwise `bwrap_error` shows the failure).
+
 ## 2. Optional `math_python` scientific environment
 
 `math_python` automatically uses `<workspaces_root>/.pyvenv/bin/python` if present, falling back
