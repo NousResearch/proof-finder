@@ -49,4 +49,4 @@ Overview of the four-phase discovery pipeline, verification gates, and isolation
   external hints cannot leak. Interactive user chats are never blocked.
 - **Host execution scope:** The plugin runs in the Hermes plugin host (`plugins.isolation: host`)
   and invokes `lean`, `lake`, `rg`, `bwrap`, and optional `tectonic`/`pdftoppm` inside the
-  configured local or WSL runner environment.
+  configured local, WSL, or SSH runner environment.

@@ -104,3 +104,79 @@ def test_math_python_falls_back_when_bwrap_cannot_create_namespace(tmp_path, mon
     assert result["sandbox"] == "subprocess"
     assert "answer=42" in result["stdout"]
     assert "No permissions" not in result["stderr"]
+
+
+def test_ssh_runner_config_quoting_and_control_master(monkeypatch, pf_pkg):
+    """SSH runner quotes arbitrary scripts/args safely and builds short ControlMaster socket paths."""
+    import subprocess
+
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    monkeypatch.setenv("PROOF_FINDER_RUNNER_MODE", "ssh")
+    monkeypatch.setenv("PROOF_FINDER_SSH_TARGET", "colab-very-long-hostname-for-testing-socket-length.example.internal")
+    monkeypatch.setenv("PROOF_FINDER_SSH_CONTROL_PERSIST", "300")
+    monkeypatch.setenv("PROOF_FINDER_SSH_EXTRA_ARGS", "-i ~/.ssh/custom_key -p 2222")
+
+    cfg = runner_mod.load_runner_config()
+    assert cfg.effective_mode == "ssh"
+    assert cfg.ssh_target.startswith("colab-very-long")
+    assert cfg.ssh_control_persist == 300
+    assert cfg.ssh_extra_args == ("-i", "~/.ssh/custom_key", "-p", "2222")
+
+    r = runner_mod.LeanRunner(cfg)
+    script = 'printf "%s|%s\\n" "$1" "$2"'
+    weird_arg1 = "hello 'single' \"double\" $HOME `uname`"
+    weird_arg2 = "line1\nline2"
+    cmd = r._base_cmd(script, [weird_arg1, weird_arg2])
+
+    assert cmd[0] == "ssh"
+    assert "-i" in cmd and "~/.ssh/custom_key" in cmd
+    assert "--" in cmd
+    dash_idx = cmd.index("--")
+    assert cmd[dash_idx + 1] == cfg.ssh_target
+    remote_cmd = cmd[dash_idx + 2]
+
+    # Verify socket path respects macOS's 104-byte Unix domain socket path limit.
+    cp_opts = [c for c in cmd if c.startswith("ControlPath=")]
+    if cp_opts:
+        assert len(cp_opts[0].split("=", 1)[1]) < 104
+
+    # Execute the exact remote shell string locally via /bin/sh -c to prove byte-exact argument survival.
+    proc = subprocess.run(["/bin/sh", "-c", remote_cmd], capture_output=True, text=True, check=True)
+    assert proc.stdout == f"{weird_arg1}|{weird_arg2}\n"
+
+
+def test_ssh_runner_requires_target_and_disables_control_master_at_zero(pf_pkg):
+    """Missing ssh_target fails cleanly in probe_environment and _base_cmd; persist=0 omits ControlMaster."""
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+
+    r_missing = runner_mod.LeanRunner(runner_mod.RunnerConfig(mode="ssh", ssh_target=""))
+    env = r_missing.probe_environment()
+    assert env["ready"] is False
+    assert env["runner_mode"] == "ssh"
+    assert "ssh_target" in env["error"]
+
+    r_no_cm = runner_mod.LeanRunner(
+        runner_mod.RunnerConfig(mode="ssh", ssh_target="box", ssh_control_persist=0)
+    )
+    cmd = r_no_cm._base_cmd("echo hi", [])
+    assert not any(tok.startswith("ControlMaster=") for tok in cmd)
+
+
+def test_ssh_spawn_detached_bash_uses_nohup_and_returns_remote_pid(pf_pkg):
+    """In ssh mode, spawn_detached_bash detaches via remote nohup and returns the remote PID."""
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    r = runner_mod.LeanRunner(runner_mod.RunnerConfig(mode="ssh", ssh_target="colab-proofs"))
+
+    seen: dict = {}
+
+    def fake_run_bash(script, *, args=None, cwd=None, stdin_text=None, timeout=120):
+        seen["script"] = script
+        seen["args"] = list(args or [])
+        return 0, "42424\n", ""
+
+    r.run_bash = fake_run_bash
+    pid = r.spawn_detached_bash("lake comparator", args=["--paranoid"], cwd="/content/ws")
+    assert pid == 42424
+    assert "nohup" in seen["script"]
+    assert seen["args"][1] == "/content/ws"
+    assert seen["args"][2] == "--paranoid"

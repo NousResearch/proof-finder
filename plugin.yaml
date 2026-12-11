@@ -41,11 +41,23 @@ config_schema:
   runner_mode:
     type: str
     default: "auto"
-    description: "Execution mode for Lean and lake: auto (local on Linux/macOS, WSL on Windows), local, or wsl."
+    description: "Execution mode for Lean and lake: auto (local on Linux/macOS, WSL on Windows), local, wsl, or ssh."
   wsl_distro:
     type: str
     default: "Ubuntu"
     description: "WSL distribution name used on Windows when runner_mode is auto or wsl (leave empty to use the default WSL distribution)."
+  ssh_target:
+    type: str
+    default: ""
+    description: "SSH host alias or user@host used when runner_mode is ssh."
+  ssh_control_persist:
+    type: int
+    default: 600
+    description: "OpenSSH ControlPersist duration in seconds for multiplexing parallel workers over one SSH socket (0 disables ControlMaster)."
+  ssh_extra_args:
+    type: str
+    default: ""
+    description: "Optional extra flags passed to ssh when runner_mode is ssh (for example '-p 2222 -o IdentitiesOnly=yes')."
   workspaces_root:
     type: str
     default: "~/proof-finder-workspaces"

@@ -295,6 +295,18 @@ def _wsl_hint_block(ws: str, paper_dir: str, runner: LeanRunner) -> str:
             "For `vision_analyze` on Windows, copy the rendered PNGs into a folder under `$TMPDIR` (converted with `wslpath`) "
             "and inspect key pages directly."
         )
+    if runner.mode == "ssh":
+        target = (runner.config.ssh_target or "").strip()
+        return (
+            f"The Lean workspace lives on remote SSH host `{target}` at `{ws}` (paper dir `{paper_dir}`).\n"
+            f"Run shell commands on the remote host via:\n"
+            f"`ssh -T {target} 'cd {paper_dir} && ...'`\n"
+            "Compile LaTeX with `tectonic paper.tex` (fallback `\"$HOME/.local/bin/tectonic\"` or `pdflatex`), "
+            "check metadata with `pdfinfo paper.pdf`, and render page PNGs with:\n"
+            f"`mkdir -p {paper_dir}/pages && rm -f {paper_dir}/pages/*.png && pdftoppm -png -r 140 {paper_dir}/paper.pdf {paper_dir}/pages/page`.\n"
+            "For `vision_analyze`, copy rendered PNGs into a local directory under `$TMPDIR` with `scp` "
+            "and inspect key pages directly."
+        )
     return (
         f"The Lean workspace lives at `{ws}` (paper dir `{paper_dir}`).\n"
         "Compile LaTeX with `tectonic paper.tex` (fallback `pdflatex`), inspect metadata with `pdfinfo paper.pdf`, "
