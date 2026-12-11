@@ -9,7 +9,7 @@ Use this workflow when driving or participating in a Lean 4 proof discovery proj
 
 ## Ground Rules
 
-- **Use ONLY `proof-finder` tools (`lean_search`, `lean_check`, `lean_goal`, `math_python`, `proof_*`) for all Lean 4, Mathlib, and numerical/symbolic experimentation.** Do NOT invoke `lean`, `lake`, `wsl`, `bwrap`, `rg`, or `python -c` via `terminal`, do NOT call `execute_code`, do NOT write temporary `.lean` probe files on disk, and do NOT load unrelated Lean or Windows/WSL interop skills.
+- **Use ONLY `proof-finder` tools (`lean_search`, `lean_check`, `lean_goal`, `lean_attempts`, `math_python`, `proof_*`) for all Lean 4, Mathlib, and numerical/symbolic experimentation.** Do NOT invoke `lean`, `lake`, `wsl`, `bwrap`, `rg`, or `python -c` via `terminal`, do NOT call `execute_code`, do NOT write temporary `.lean` probe files on disk, and do NOT load unrelated Lean or Windows/WSL interop skills.
 - Use `math_python(code=...)` for fast sandboxed numerical conjectures, counterexample searches, symbolic algebra, linear algebra, or SMT checks (`sympy`, `numpy`, `mpmath`, `z3` when installed, else Python stdlib; read-only networkless `bwrap` sandbox).
 - Never edit `Challenge.lean`, `comparator.json`, `lakefile.toml`, or `lake-manifest.json`.
 - A proof is **not** accepted just because `lean_check` shows zero errors: `sorry_count` must be `0`, `proof_submit_lemma` must pass `lake build` and `#print axioms` with standard axioms only (`propext`, `Quot.sound`, `Classical.choice`), and the root theorem is **verified** only when `proof_verify` (`lake comparator`) returns `status: "accepted"` and `exit_code: 0`.
@@ -33,7 +33,8 @@ When a user starts from plain English (e.g. via **Draft in chat** on `/proofs`) 
 2. **Find Mathlib lemmas before guessing names.** Call `lean_search(project_id=..., query=...)` to get exact declaration signatures and targeted `import Mathlib....` lines. Targeted imports elaborate much faster than `import Mathlib`.
 3. **Iterate in the warm LSP.**
    - Call `lean_check(project_id=..., rel_path=..., code=...)` to elaborate your draft in ~0.2-2s with Mathlib already loaded.
-   - Call `lean_goal(project_id=..., rel_path=..., line=..., col=..., include_hover=true)` at any `sorry` or failing tactic line to inspect the exact tactic state.
+   - Call `lean_goal(project_id=..., rel_path=..., line=..., col=..., include_hover=true, include_code_actions=true)` at any `sorry` or failing tactic line (or pass `end_line=...` to trace goals across a whole tactic block in one call).
+   - Call `lean_attempts(project_id=..., rel_path=..., start_line=..., end_line=..., attempts=[...])` to batch-probe multiple candidate tactic blocks in memory without touching disk.
 4. **Record dead ends.** If a strategy fails or stalls after several edits, call `proof_record_attempt` with `outcome="failed"` or `"stalled"`, a short `strategy`, and the exact mathematical or Lean obstruction in `lesson`.
 5. **Decompose cleanly (atomic stubs).** When splitting a parent lemma into 2-6 helper lemmas under `src/Lemmas/<Name>.lean`, call `proof_decompose(project_id=..., parent_lemma=..., sublemmas=[...], parent_code=...)`. The tool automatically creates and `lake build`s stub files for new leaves and resets the workspace LSP so `parent_code` importing `Lemmas.<Name>` compiles in one call.
    - If a proposed helper lemma turns out to be false, prove its negation (or record a concrete counterexample) and log `outcome="disproved"` via `proof_record_attempt`.
