@@ -2320,3 +2320,253 @@ def test_lsp_sync_document_serializes_same_uri_and_preserves_diagnostics():
     assert out1["res"]["error_count"] == 1
     assert out2["res"]["ok"] is True
     assert out2["res"]["error_count"] == 0
+
+
+def test_reconcile_requires_exit_file_and_zero_code_for_comparator_acceptance(pf_db, tmp_path: Path):
+    """reconcile_running_verification must not accept before .exit is written or on non-zero exit."""
+    api = _load_api_module()
+    store = api._mod("store")
+    lp = api._mod("lean_project")
+    runner_mod = api._mod("runner")
+    store.reset_schema_cache()
+
+    ws = tmp_path / "reconcile-ws"
+    (ws / "logs").mkdir(parents=True)
+    log = ws / "logs" / "comparator-plain-1.log"
+    log.write_text("info: Main.lean:3:0: Your solution is okay!\n", encoding="utf-8")
+
+    store.create_project(
+        project_id="cmp-gate",
+        title="Comparator Gate",
+        description="",
+        workspace_path=str(ws),
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256="a" * 64,
+        theorem_names=["Demo.main"],
+        root_lemmas=[{"name": "Demo.main", "statement": "theorem main : True"}],
+        db_path=pf_db,
+    )
+    v = store.create_verification(
+        project_id="cmp-gate",
+        mode="plain",
+        challenge_sha256="a" * 64,
+        solution_sha256="b" * 64,
+        log_path=str(log),
+        db_path=pf_db,
+    )
+    r = runner_mod.LeanRunner(runner_mod.RunnerConfig(mode="local"))
+
+    # 1. No .exit file yet: spoofed or partial log line must keep status running.
+    rec1 = lp.reconcile_running_verification("cmp-gate", runner=r, db_path=pf_db)
+    assert rec1["status"] == "running"
+    assert store.get_project("cmp-gate", db_path=pf_db)["status"] != "verified"
+
+    # 2. Non-zero .exit file with spoofed standalone line must reject.
+    log.write_text("Your solution is okay!\nerror: comparator failed\n", encoding="utf-8")
+    Path(f"{log}.exit").write_text("1\n", encoding="utf-8")
+    rec2 = lp.reconcile_running_verification("cmp-gate", runner=r, db_path=pf_db)
+    assert rec2["id"] == v["id"]
+    assert rec2["status"] == "rejected"
+    assert rec2["exit_code"] == 1
+    assert store.get_project("cmp-gate", db_path=pf_db)["status"] != "verified"
+
+    # 3. Clean exit code 0 + standalone verdict line accepts and marks verified.
+    log2 = ws / "logs" / "comparator-plain-2.log"
+    log2.write_text("nanoda kernel accepts the solution\nLean default kernel accepts the solution\nYour solution is okay!\n", encoding="utf-8")
+    Path(f"{log2}.exit").write_text("0\n", encoding="utf-8")
+    store.create_verification(
+        project_id="cmp-gate",
+        mode="plain",
+        challenge_sha256="a" * 64,
+        solution_sha256="b" * 64,
+        log_path=str(log2),
+        db_path=pf_db,
+    )
+    rec3 = lp.reconcile_running_verification("cmp-gate", runner=r, db_path=pf_db)
+    assert rec3["status"] == "accepted"
+    assert rec3["exit_code"] == 0
+    assert store.get_project("cmp-gate", db_path=pf_db)["status"] == "verified"
+
+
+def test_parse_print_axioms_anchored_to_target_declaration():
+    """parse_print_axioms ignores stray warnings/other decls and never lets an empty match mask sorryAx."""
+    api = _load_api_module()
+    lp = api._mod("lean_project")
+
+    spoofed = (
+        "warning: helper 'trivial_ok' does not depend on any axioms\n"
+        "'Demo.target' depends on axioms: [sorryAx]\n"
+    )
+    ok, axioms = lp.parse_print_axioms(spoofed, decl_name="_root_.Demo.target")
+    assert ok is True
+    assert axioms == ["sorryAx"]
+
+    # Unqualified call still catches sorryAx instead of short-circuiting on the earlier warning.
+    ok_any, axioms_any = lp.parse_print_axioms(spoofed)
+    assert ok_any is True
+    assert "sorryAx" in axioms_any
+
+    # Duplicate matching lines union axioms so a spoofed axiom-free line cannot hide sorryAx.
+    dual = (
+        "'Demo.target' does not depend on any axioms\n"
+        "'Demo.target' depends on axioms: [propext, sorryAx]\n"
+    )
+    ok_dual, axioms_dual = lp.parse_print_axioms(dual, decl_name="Demo.target")
+    assert ok_dual is True
+    assert axioms_dual == ["propext", "sorryAx"]
+
+    # Wrong declaration name is rejected.
+    ok_miss, axioms_miss = lp.parse_print_axioms("'Other.decl' does not depend on any axioms\n", decl_name="Demo.target")
+    assert ok_miss is False
+    assert axioms_miss == []
+
+    # Primed Lean theorem names (e.g. `abs_mul_le'` -> `'Demo.abs_mul_le''`) and line-wrapped axiom lists.
+    wrapped = (
+        "'VeryLongNamespace.abs_mul_le'' depends on axioms: [propext,\n"
+        " Classical.choice,\n"
+        " Quot.sound]\n"
+    )
+    ok_wrap, axioms_wrap = lp.parse_print_axioms(wrapped, decl_name="_root_.VeryLongNamespace.abs_mul_le'")
+    assert ok_wrap is True
+    assert axioms_wrap == ["propext", "Classical.choice", "Quot.sound"]
+
+    primed_none = "'Demo.foo'' does not depend on any axioms\n"
+    ok_pnone, axioms_pnone = lp.parse_print_axioms(primed_none, decl_name="Demo.foo'")
+    assert ok_pnone is True
+    assert axioms_pnone == []
+
+
+def test_submit_lemma_and_disproof_rollback_workspace_on_rejection(pf_db, tmp_path: Path):
+    """Rejected submit_lemma / submit_disproof must restore prior files and never leave tainted modules on disk."""
+    import hashlib
+
+    api = _load_api_module()
+    store = api._mod("store")
+    lp = api._mod("lean_project")
+    runner_mod = api._mod("runner")
+    store.reset_schema_cache()
+
+    ws = tmp_path / "rollback-ws"
+    (ws / "src" / "Lemmas").mkdir(parents=True)
+    chal_text = "theorem target_thm : True := by sorry\n"
+    (ws / "Challenge.lean").write_text(chal_text, encoding="utf-8")
+    chal_sha = hashlib.sha256(chal_text.encode("utf-8")).hexdigest()
+
+    good_path = ws / "src" / "Lemmas" / "Good.lean"
+    original_code = "import Mathlib\ntheorem good : True := trivial\n"
+    good_path.write_text(original_code, encoding="utf-8")
+
+    store.create_project(
+        project_id="rb-demo",
+        title="Rollback Demo",
+        description="",
+        workspace_path=str(ws),
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256=chal_sha,
+        theorem_names=["target_thm"],
+        root_lemmas=[{"name": "target_thm", "module_path": "src/Main.lean", "statement": "theorem target_thm : True"}],
+        db_path=pf_db,
+    )
+    store.add_decomposition(
+        project_id="rb-demo",
+        parent_lemma_ref="target_thm",
+        sublemmas=[{"name": "good", "module_path": "src/Lemmas/Good.lean", "statement": "theorem good : True"}],
+        db_path=pf_db,
+    )
+
+    build_calls: list[list[str]] = []
+    audit_inputs: list[str] = []
+    fail_next_build = [True]
+
+    class RollbackFakeRunner:
+        mode = "local"
+        config = runner_mod.RunnerConfig(mode="local", default_timeout_seconds=10)
+
+        def path_exists(self, p):
+            return Path(p).exists()
+
+        def read_text(self, p):
+            return Path(p).read_text(encoding="utf-8")
+
+        def file_sha256(self, p):
+            return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+        def write_text(self, p, text):
+            Path(p).parent.mkdir(parents=True, exist_ok=True)
+            Path(p).write_text(text, encoding="utf-8")
+
+        def run_bash(self, script, args=None, cwd=None, stdin_text=None, timeout=10):
+            if "lake build" in script:
+                build_calls.append(list(args or []))
+                if fail_next_build[0]:
+                    return (1, "", "type mismatch")
+                return (0, "built", "")
+            if "lake env lean --stdin" in script:
+                if stdin_text is not None:
+                    audit_inputs.append(stdin_text)
+                    return (0, "'good' depends on axioms: [sorryAx]\n", "")
+                return (0, "'disproof_main' depends on axioms: [sorryAx]\n", "")
+            return (0, "", "")
+
+    fr = RollbackFakeRunner()
+
+    # 1. Failed lake build restores original Good.lean.
+    res_build = lp.submit_lemma(
+        project_id="rb-demo",
+        lemma_ref="good",
+        code="import Mathlib\ntheorem good : True := broken\n",
+        runner=fr,
+        db_path=pf_db,
+    )
+    assert res_build["accepted"] is False and res_build["stage"] == "lake_build"
+    assert good_path.read_text(encoding="utf-8") == original_code
+
+    # 2. Failed axiom audit restores original Good.lean, rebuilds its .olean, and uses _root_. qualification.
+    fail_next_build[0] = False
+    build_calls.clear()
+    res_ax = lp.submit_lemma(
+        project_id="rb-demo",
+        lemma_ref="good",
+        code="import Mathlib\ntheorem good : True := by sorry\n",
+        runner=fr,
+        db_path=pf_db,
+    )
+    assert res_ax["accepted"] is False and res_ax["stage"] == "axiom_audit"
+    assert good_path.read_text(encoding="utf-8") == original_code
+    assert len(build_calls) == 2  # initial build + rollback rebuild of restored module
+    assert any("#print axioms _root_.good" in src for src in audit_inputs)
+
+    # 3. Failed submit_disproof deletes the newly created src/Lemmas/Disproof.lean instead of polluting Lemmas/.
+    disproof_path = ws / "src" / "Lemmas" / "Disproof.lean"
+    assert not disproof_path.exists()
+    res_dp = lp.submit_disproof(
+        project_id="rb-demo",
+        code="import Challenge\ntheorem disproof_main : ¬ True := fun _ => False.elim undefined\n",
+        disproof_theorem="disproof_main",
+        runner=fr,
+        db_path=pf_db,
+    )
+    assert res_dp["accepted"] is False and res_dp["stage"] == "contradiction_bridge"
+    assert not disproof_path.exists()
+
+    # 4. Timeout during lake build also restores Good.lean instead of leaving broken code on disk.
+    import subprocess as _subprocess
+
+    def _boom_run_bash(script, args=None, cwd=None, stdin_text=None, timeout=10):
+        raise _subprocess.TimeoutExpired(cmd="lake build", timeout=timeout)
+
+    fr.run_bash = _boom_run_bash
+    try:
+        lp.submit_lemma(
+            project_id="rb-demo",
+            lemma_ref="good",
+            code="import Mathlib\ntheorem good : True := timed_out\n",
+            runner=fr,
+            db_path=pf_db,
+        )
+        assert False, "expected TimeoutExpired"
+    except _subprocess.TimeoutExpired:
+        pass
+    assert good_path.read_text(encoding="utf-8") == original_code
