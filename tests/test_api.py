@@ -2362,6 +2362,12 @@ def test_reconcile_requires_exit_file_and_zero_code_for_comparator_acceptance(pf
     assert rec1["status"] == "running"
     assert store.get_project("cmp-gate", db_path=pf_db)["status"] != "verified"
 
+    # 1b. Empty .exit file (mid-write) must also keep status running instead of false-rejecting.
+    Path(f"{log}.exit").write_text("", encoding="utf-8")
+    rec1b = lp.reconcile_running_verification("cmp-gate", runner=r, db_path=pf_db)
+    assert rec1b["status"] == "running"
+    assert store.get_project("cmp-gate", db_path=pf_db)["status"] != "verified"
+
     # 2. Non-zero .exit file with spoofed standalone line must reject.
     log.write_text("Your solution is okay!\nerror: comparator failed\n", encoding="utf-8")
     Path(f"{log}.exit").write_text("1\n", encoding="utf-8")
@@ -2450,7 +2456,7 @@ def test_submit_lemma_and_disproof_rollback_workspace_on_rejection(pf_db, tmp_pa
     ws = tmp_path / "rollback-ws"
     (ws / "src" / "Lemmas").mkdir(parents=True)
     chal_text = "theorem target_thm : True := by sorry\n"
-    (ws / "Challenge.lean").write_text(chal_text, encoding="utf-8")
+    (ws / "Challenge.lean").write_bytes(chal_text.encode("utf-8"))
     chal_sha = hashlib.sha256(chal_text.encode("utf-8")).hexdigest()
 
     good_path = ws / "src" / "Lemmas" / "Good.lean"

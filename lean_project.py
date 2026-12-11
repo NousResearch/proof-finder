@@ -1095,8 +1095,9 @@ def reconcile_running_verification(
     try:
         if r.path_exists(exit_path):
             raw_rc = r.read_text(exit_path).strip()
-            has_exit_file = True
-            exit_code = int(raw_rc) if raw_rc.lstrip("-").isdigit() else None
+            if raw_rc:
+                has_exit_file = True
+                exit_code = int(raw_rc) if raw_rc.lstrip("-").isdigit() else None
     except Exception:
         pass
 
@@ -1219,7 +1220,7 @@ if [ -n "$flag" ]; then
 else
   lake comparator > "$log" 2>&1 || rc=$?
 fi
-echo "$rc" > "${log}.exit"
+printf '%s\n' "$rc" > "${log}.exit.tmp" && mv -f "${log}.exit.tmp" "${log}.exit"
 exit "$rc"
 """
     try:
