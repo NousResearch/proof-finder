@@ -18,8 +18,10 @@ from . import store
 
 logger = logging.getLogger(__name__)
 
-_AXIOMS_LIST_RE = re.compile(r"depends on axioms:\s*\[([^\]]*)\]")
-_AXIOMS_NONE_RE = re.compile(r"does not depend on any axioms")
+_AXIOMS_LINE_RE = re.compile(
+    r"^\s*'([^\r\n]+)'\s+(?:(does not depend on any axioms)|depends on axioms:\s*\[([^\]]*)\])\s*$",
+    re.MULTILINE,
+)
 _SAFE_LEAN_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_'.]*$")
 _KERNEL_PATTERNS = [
     ("nanoda", re.compile(r"nanoda kernel accepts", re.IGNORECASE)),
@@ -338,17 +340,95 @@ def check_challenge_integrity(project: dict[str, Any], runner: Optional[LeanRunn
         }
 
 
-def parse_print_axioms(output: str) -> tuple[bool, list[str]]:
-    """Parse Lean's ``#print axioms`` output. Returns (recognized, axioms)."""
-    if _AXIOMS_NONE_RE.search(output):
-        return True, []
-    m = _AXIOMS_LIST_RE.search(output)
-    if not m:
-        return False, []
-    raw = m.group(1).strip()
-    if not raw:
-        return True, []
-    return True, [tok.strip() for tok in raw.split(",") if tok.strip()]
+def parse_print_axioms(output: str, decl_name: Optional[str] = None) -> tuple[bool, list[str]]:
+    """Parse Lean's ``#print axioms`` output anchored to exact Lean report lines.
+
+    When ``decl_name`` is given, only lines reporting that exact declaration (stripping any
+    leading ``_root_.`` prefix, which Lean omits when printing) are accepted. If multiple
+    matching lines appear, their axiom sets are unioned so an earlier stray or spoofed
+    ``does not depend on any axioms`` line can never mask a disallowed axiom.
+    """
+    expected = decl_name.strip().removeprefix("_root_.") if decl_name else None
+    matched = False
+    axioms: list[str] = []
+    seen: set[str] = set()
+    for m in _AXIOMS_LINE_RE.finditer(output or ""):
+        reported_decl, is_none, raw_list = m.groups()
+        if expected is not None and reported_decl != expected:
+            continue
+        matched = True
+        if is_none is not None:
+            continue
+        raw = (raw_list or "").strip()
+        if raw:
+            for tok in raw.split(","):
+                clean = tok.strip()
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    axioms.append(clean)
+    return matched, axioms
+
+
+def _snapshot_file(r: LeanRunner, full_path: str) -> tuple[bool, Optional[str]]:
+    """Capture prior file existence and contents so rejected submissions can roll back cleanly."""
+    try:
+        exists = r.path_exists(full_path) if hasattr(r, "path_exists") else Path(full_path).exists()
+    except Exception:
+        return False, None
+    if not exists:
+        return False, None
+    try:
+        if hasattr(r, "read_text"):
+            return True, r.read_text(full_path)
+        if getattr(r, "mode", "local") == "local":
+            return True, Path(full_path).read_text(encoding="utf-8")
+    except Exception:
+        pass
+    return True, None
+
+
+def _restore_file(
+    r: LeanRunner,
+    ws: str,
+    full_path: str,
+    module_name: str,
+    prev_existed: bool,
+    prev_content: Optional[str],
+    *,
+    rebuild_olean: bool,
+) -> None:
+    """Restore a workspace source file (and rebuild/remove its .olean) after a rejected submission."""
+    try:
+        if prev_existed:
+            if prev_content is not None:
+                r.write_text(full_path, prev_content)
+                if rebuild_olean:
+                    _run_locked_lake_build(
+                        r,
+                        ws,
+                        [module_name],
+                        timeout=max(r.config.default_timeout_seconds, 180),
+                    )
+        else:
+            if getattr(r, "mode", "local") == "local":
+                Path(full_path).unlink(missing_ok=True)
+            else:
+                r.run_bash('rm -f -- "$1"', args=[full_path], timeout=15)
+            if rebuild_olean:
+                mod_rel = module_name.replace(".", "/")
+                r.run_bash(
+                    'rm -f -- '
+                    '"$1/.lake/build/lib/lean/${2}.olean" "$1/.lake/build/lib/lean/${2}.olean.hash" '
+                    '"$1/.lake/build/lib/lean/${2}.olean.server" "$1/.lake/build/lib/lean/${2}.olean.private" '
+                    '"$1/.lake/build/lib/lean/${2}.ilean" "$1/.lake/build/lib/lean/${2}.ilean.hash" '
+                    '"$1/.lake/build/lib/lean/${2}.trace" '
+                    '"$1/.lake/build/ir/${2}.c" "$1/.lake/build/ir/${2}.c.hash" "$1/.lake/build/ir/${2}.setup.json" '
+                    '"$1/.lake/build/lib/${2}.olean" "$1/.lake/build/lib/${2}.ilean"',
+                    args=[ws, mod_rel],
+                    timeout=15,
+                )
+    except Exception:
+        logger.debug("Rollback cleanup failed for %s", full_path, exc_info=True)
 
 
 def _default_sublemma_module_path(name: str) -> str:
@@ -557,16 +637,46 @@ def submit_lemma(
     r = runner or LeanRunner(load_runner_config())
     ws = proj["workspace_path"].rstrip("/")
     full_path = f"{ws}/{rel_path}"
-    # Build the module under the workspace flock so parallel workers never collide on .lake/.
+    fq_decl = decl_name.removeprefix("_root_.")
+    # Snapshot, build, and axiom-audit atomically under the workspace lock so parallel workers
+    # never race on the module or inherit a broken / axiom-tainted file or .olean on rejection.
     t0 = time.monotonic()
+    rc_ax = 0
+    out_ax = ""
+    err_ax = ""
+    recognized = False
+    axioms: list[str] = []
+    disallowed: list[str] = []
     with _workspace_build_lock(ws):
-        r.write_text(full_path, code.rstrip() + "\n")
-        rc_build, out_build, err_build = _run_locked_lake_build(
-            r,
-            ws,
-            [module_name],
-            timeout=max(r.config.default_timeout_seconds, 180),
-        )
+        prev_existed, prev_content = _snapshot_file(r, full_path)
+        built_ok = False
+        try:
+            r.write_text(full_path, code.rstrip() + "\n")
+            rc_build, out_build, err_build = _run_locked_lake_build(
+                r,
+                ws,
+                [module_name],
+                timeout=max(r.config.default_timeout_seconds, 180),
+            )
+            if rc_build != 0:
+                _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=False)
+            else:
+                built_ok = True
+                audit_src = f"import {module_name}\n#print axioms _root_.{fq_decl}\n"
+                rc_ax, out_ax, err_ax = r.run_bash(
+                    'export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"\nlake env lean --stdin',
+                    cwd=ws,
+                    stdin_text=audit_src,
+                    timeout=max(r.config.default_timeout_seconds, 120),
+                )
+                combined_ax = (out_ax + "\n" + err_ax).strip()
+                recognized, axioms = parse_print_axioms(combined_ax, decl_name=fq_decl)
+                disallowed = [a for a in axioms if a not in store.STANDARD_AXIOMS]
+                if rc_ax != 0 or not recognized or disallowed:
+                    _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=True)
+        except BaseException:
+            _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=built_ok)
+            raise
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     combined_build = (out_build + "\n" + err_build).strip()
     if rc_build != 0:
@@ -592,18 +702,7 @@ def submit_lemma(
             "elapsed_ms": elapsed_ms,
         }
 
-    # Check exact axioms via a fresh Lean invocation importing the built module.
-    audit_src = f"import {module_name}\n#print axioms {decl_name}\n"
-    rc_ax, out_ax, err_ax = r.run_bash(
-        'export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"\nlake env lean --stdin',
-        cwd=ws,
-        stdin_text=audit_src,
-        timeout=max(r.config.default_timeout_seconds, 120),
-    )
     combined_ax = (out_ax + "\n" + err_ax).strip()
-    recognized, axioms = parse_print_axioms(combined_ax)
-    disallowed = [a for a in axioms if a not in store.STANDARD_AXIOMS]
-
     if rc_ax != 0 or not recognized or disallowed:
         reason = (
             f"Disallowed axioms: {disallowed}"
@@ -732,15 +831,51 @@ def submit_disproof(
 
     ws = proj["workspace_path"].rstrip("/")
     full_path = f"{ws}/{rel_path}"
+    fq_disproof = disproof_ident.removeprefix("_root_.")
+    fq_target = target_ident.removeprefix("_root_.")
     t0 = time.monotonic()
+    rc_ax = 0
+    out_ax = ""
+    err_ax = ""
+    recognized = False
+    axioms: list[str] = []
+    disallowed: list[str] = []
     with _workspace_build_lock(ws):
-        r.write_text(full_path, code.rstrip() + "\n")
-        rc_build, out_build, err_build = _run_locked_lake_build(
-            r,
-            ws,
-            ["Challenge", module_name],
-            timeout=max(r.config.default_timeout_seconds, 180),
-        )
+        prev_existed, prev_content = _snapshot_file(r, full_path)
+        built_ok = False
+        try:
+            r.write_text(full_path, code.rstrip() + "\n")
+            rc_build, out_build, err_build = _run_locked_lake_build(
+                r,
+                ws,
+                ["Challenge", module_name],
+                timeout=max(r.config.default_timeout_seconds, 180),
+            )
+            if rc_build != 0:
+                _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=False)
+            else:
+                built_ok = True
+                # Kernel contradiction bridge + strict axiom audit on the disproof theorem itself.
+                bridge_code = (
+                    f"import Challenge\n"
+                    f"import {module_name}\n"
+                    f"example : False := (_root_.{fq_disproof}) (_root_.{fq_target})\n"
+                    f"#print axioms _root_.{fq_disproof}\n"
+                )
+                rc_ax, out_ax, err_ax = r.run_bash(
+                    'printf "%s" "$1" | lake env lean --stdin',
+                    args=[bridge_code],
+                    cwd=ws,
+                    timeout=max(r.config.default_timeout_seconds, 120),
+                )
+                combined_ax = (out_ax + "\n" + err_ax).strip()
+                recognized, axioms = parse_print_axioms(combined_ax, decl_name=fq_disproof)
+                disallowed = [a for a in axioms if a not in store.STANDARD_AXIOMS]
+                if rc_ax != 0 or not recognized or disallowed:
+                    _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=True)
+        except BaseException:
+            _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=built_ok)
+            raise
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     combined_build = (out_build + "\n" + err_build).strip()
     if rc_build != 0:
@@ -752,23 +887,7 @@ def submit_disproof(
             "elapsed_ms": elapsed_ms,
         }
 
-    # Kernel contradiction bridge + strict axiom audit on the disproof theorem itself.
-    bridge_code = (
-        f"import Challenge\n"
-        f"import {module_name}\n"
-        f"example : False := (_root_.{disproof_ident}) (_root_.{target_ident})\n"
-        f"#print axioms _root_.{disproof_ident}\n"
-    )
-    rc_ax, out_ax, err_ax = r.run_bash(
-        'printf "%s" "$1" | lake env lean --stdin',
-        args=[bridge_code],
-        cwd=ws,
-        timeout=max(r.config.default_timeout_seconds, 120),
-    )
     combined_ax = (out_ax + "\n" + err_ax).strip()
-    recognized, axioms = parse_print_axioms(combined_ax)
-    disallowed = [a for a in axioms if a not in store.STANDARD_AXIOMS]
-
     if rc_ax != 0 or not recognized or disallowed:
         return {
             "accepted": False,
@@ -976,8 +1095,9 @@ def reconcile_running_verification(
     try:
         if r.path_exists(exit_path):
             raw_rc = r.read_text(exit_path).strip()
-            has_exit_file = True
-            exit_code = int(raw_rc) if raw_rc.lstrip("-").isdigit() else None
+            if raw_rc:
+                has_exit_file = True
+                exit_code = int(raw_rc) if raw_rc.lstrip("-").isdigit() else None
     except Exception:
         pass
 
@@ -988,20 +1108,7 @@ def reconcile_running_verification(
     except Exception:
         log_text = ""
 
-    solution_ok = "Your solution is okay!" in log_text
-    if solution_ok and (exit_code is None or exit_code == 0):
-        kernels = _parse_accepted_kernels(log_text)
-        finished = store.finish_verification(
-            verification_id=running["id"],
-            status="accepted",
-            exit_code=0,
-            kernels=kernels,
-            output_tail=log_text[-6000:],
-            db_path=db_path,
-        )
-        emit_event("verification.finished", {"project_id": project_id, "verification_id": running["id"]})
-        return finished
-
+    solution_ok = any(line.strip() == "Your solution is okay!" for line in log_text.splitlines())
     if has_exit_file:
         kernels = _parse_accepted_kernels(log_text)
         status = "accepted" if (exit_code == 0 and solution_ok) else "rejected"
@@ -1113,7 +1220,7 @@ if [ -n "$flag" ]; then
 else
   lake comparator > "$log" 2>&1 || rc=$?
 fi
-echo "$rc" > "${log}.exit"
+printf '%s\n' "$rc" > "${log}.exit.tmp" && mv -f "${log}.exit.tmp" "${log}.exit"
 exit "$rc"
 """
     try:
