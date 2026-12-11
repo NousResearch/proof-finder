@@ -62,6 +62,10 @@ config_schema:
     type: int
     default: 90
     description: "Default timeout in seconds for warm Lean LSP checks and goals."
+  max_open_docs:
+    type: int
+    default: 4
+    description: "Maximum Lean documents kept open per LSP session before least-recently-used workers are closed via textDocument/didClose."
   comparator_timeout_seconds:
     type: int
     default: 7200

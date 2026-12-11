@@ -29,4 +29,4 @@ jobs:
         run: node tests/js/render_test.mjs
 
       - name: Python store & API tests
-        run: pytest -v tests/test_store.py tests/test_api.py tests/test_runner.py
+        run: pytest -v tests/test_store.py tests/test_api.py tests/test_runner.py tests/test_lsp.py

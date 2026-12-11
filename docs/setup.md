@@ -81,6 +81,7 @@ Configure under `plugins.entries.proof-finder.settings` (environment variables o
 | `mathlib_template_dir` | `PROOF_FINDER_MATHLIB_TEMPLATE` | `""` | Optional existing prebuilt Mathlib template directory |
 | `lean_toolchain` | `PROOF_FINDER_LEAN_TOOLCHAIN` | `"leanprover/lean4:v4.35.0"` | Lean 4 toolchain used when bootstrapping `_base` |
 | `default_timeout_seconds` | — | `90` | Timeout for warm Lean LSP checks and goal queries |
+| `max_open_docs` | `PROOF_FINDER_MAX_OPEN_DOCS` | `4` | Max Lean documents held open per LSP session before LRU `textDocument/didClose` eviction |
 | `comparator_timeout_seconds` | — | `7200` | Timeout for async `lake comparator` runs (`--paranoid` allows at least `14400`) |
 | `paper_author_name` | `PROOF_FINDER_PAPER_AUTHOR` | `"Hermes Agent"` | Author name in Phase C LaTeX preambles and PDF metadata |
 | `paper_author_affiliation` | `PROOF_FINDER_PAPER_AFFILIATION` | `""` | Optional affiliation line in Phase C LaTeX preambles and PDF metadata |
