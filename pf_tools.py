@@ -134,6 +134,7 @@ def _handle_create_project(args: dict[str, Any], **kwargs: Any) -> str:
             theorem_names=args.get("theorem_names"),
             initial_solution=args.get("initial_solution"),
             verify_challenge=bool(args.get("verify_challenge", True)),
+            extra_requires=args.get("extra_requires"),
         )
         return _ok({"created": True, "project": detail})
     except Exception as exc:
@@ -723,6 +724,20 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                     "verify_challenge": {
                         "type": "boolean",
                         "description": "Compile Challenge.lean via lake build before freezing SHA-256 and creating the project (default true).",
+                    },
+                    "extra_requires": {
+                        "type": "array",
+                        "description": "Optional additional Lake [[require]] dependencies ({name, path} or {name, git, rev?}) appended to lakefile.toml.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "path": {"type": "string"},
+                                "git": {"type": "string"},
+                                "rev": {"type": "string"},
+                            },
+                            "required": ["name"],
+                        },
                     },
                 },
                 "required": ["project_id", "challenge_code"],

@@ -66,6 +66,22 @@ config_schema:
     type: int
     default: 7200
     description: "Timeout in seconds for asynchronous lake comparator verification runs (paranoid runs allow at least 14400s)."
+  lean_num_threads:
+    type: int
+    default: 0
+    description: "Optional LEAN_NUM_THREADS cap exported to Lean and Lake commands (0 leaves Lake's default)."
+  lake_build_args:
+    type: str
+    default: ""
+    description: "Optional extra flags passed to lake build (for example '--wfail')."
+  extra_requires:
+    type: str
+    default: ""
+    description: "Optional JSON list (or YAML list) of additional Lake [[require]] entries ({name, path} or {name, git, rev?}) added to new workspaces."
+  comparator_command:
+    type: str
+    default: ""
+    description: "Optional operator-configured shell command overriding default sandboxed `lake comparator` (receives $1=mode, $2=log_path, $3=workspace_path; leave empty for default sandboxed verification)."
   paper_author_name:
     type: str
     default: "Hermes Agent"

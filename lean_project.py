@@ -68,8 +68,10 @@ def _run_locked_lake_build(
         '  lake build "$@"\n'
         'fi\n'
     )
+    build_args = list(getattr(getattr(r, "config", None), "lake_build_args", ()) or ())
+    full_args = build_args + list(modules)
     with _workspace_build_lock(ws):
-        return r.run_bash(script, args=modules, cwd=ws, timeout=timeout)
+        return r.run_bash(script, args=full_args, cwd=ws, timeout=timeout)
 
 
 def _extract_qualified_theorems(challenge_code: str) -> dict[str, str]:
@@ -157,8 +159,62 @@ def _lake_package_name(project_slug: str) -> str:
     return safe_name
 
 
-def _build_lakefile(project_slug: str, mathlib_rev: str) -> str:
+_SAFE_PKG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+
+
+def _format_extra_requires(extra_requires: Optional[list[dict[str, str]]]) -> str:
+    """Validate and format optional extra ``[[require]]`` TOML stanzas for ``lakefile.toml``."""
+    if not extra_requires:
+        return ""
+    blocks: list[str] = []
+    seen: set[str] = set()
+    for raw in extra_requires:
+        if not isinstance(raw, dict):
+            raise ValueError(f"extra_requires entries must be dicts (got {type(raw).__name__}).")
+        name = str(raw.get("name") or "").strip()
+        if not name or not _SAFE_PKG_NAME_RE.fullmatch(name):
+            raise ValueError(f"Invalid Lean package name in extra_requires: {name!r}")
+        if name.lower() == "mathlib" or name in seen:
+            continue
+        seen.add(name)
+        path_val = str(raw.get("path") or "").strip()
+        git_val = str(raw.get("git") or "").strip()
+        rev_val = str(raw.get("rev") or "").strip()
+        if not path_val and not git_val:
+            raise ValueError(f"extra_requires entry {name!r} must specify 'path' or 'git'.")
+        if any("\n" in v or "\r" in v for v in (path_val, git_val, rev_val)):
+            raise ValueError(f"extra_requires entry {name!r} contains illegal newline characters.")
+        lines = ["[[require]]", f"name = {json.dumps(name)}"]
+        if path_val:
+            lines.append(f"path = {json.dumps(path_val)}")
+        else:
+            lines.append(f"git = {json.dumps(git_val)}")
+            if rev_val:
+                lines.append(f"rev = {json.dumps(rev_val)}")
+        blocks.append("\n".join(lines))
+    return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
+
+
+def _merge_extra_requires(
+    base: Optional[tuple[dict[str, str], ...] | list[dict[str, str]]],
+    override: Optional[list[dict[str, str]]],
+) -> list[dict[str, str]]:
+    by_name: dict[str, dict[str, str]] = {}
+    for source in (base or (), override or ()):
+        for entry in source:
+            if isinstance(entry, dict) and str(entry.get("name") or "").strip():
+                by_name[str(entry["name"]).strip()] = dict(entry)
+    return list(by_name.values())
+
+
+def _build_lakefile(
+    project_slug: str,
+    mathlib_rev: str,
+    *,
+    extra_requires: Optional[list[dict[str, str]]] = None,
+) -> str:
     safe_name = _lake_package_name(project_slug)
+    extra_block = _format_extra_requires(extra_requires)
     return f'''name = "{safe_name}"
 srcDir = "src"
 defaultTargets = ["Lemmas", "Main"]
@@ -170,7 +226,7 @@ relaxedAutoImplicit = false
 [[require]]
 name = "mathlib"
 git = "https://github.com/leanprover-community/mathlib4"
-rev = "{mathlib_rev}"
+rev = "{mathlib_rev}"{extra_block}
 
 [[lean_lib]]
 name = "Lemmas"
@@ -195,6 +251,7 @@ def init_project(
     description: str = "",
     initial_solution: Optional[str] = None,
     verify_challenge: bool = True,
+    extra_requires: Optional[list[dict[str, str]]] = None,
     runner: Optional[LeanRunner] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -262,7 +319,8 @@ done
     if not mathlib_rev:
         raise RuntimeError("Could not determine mathlib revision from template lake-manifest.json.")
 
-    lakefile_toml = _build_lakefile(pid, mathlib_rev)
+    merged_requires = _merge_extra_requires(getattr(r.config, "extra_requires", ()), extra_requires)
+    lakefile_toml = _build_lakefile(pid, mathlib_rev, extra_requires=merged_requires)
     solution_code = initial_solution if initial_solution is not None else challenge_code
     comparator_cfg = json.dumps(
         {
@@ -1167,6 +1225,7 @@ def start_comparator(
 
     r = runner or LeanRunner(load_runner_config())
     ws = proj["workspace_path"].rstrip("/")
+    custom_cmd = str(getattr(r.config, "comparator_command", "") or "").strip()
 
     # Guard against spawning a duplicate comparator if a prior detached process is still live in this workspace.
     if _is_comparator_alive(r, f"{ws}/logs/comparator-") is True:
@@ -1176,7 +1235,7 @@ def start_comparator(
                 continue
             lp = str(v.get("log_path") or "").strip()
             if lp and _is_comparator_alive(r, lp) is True:
-                return {"verification": v, "already_running": True}
+                return {"verification": v, "already_running": True, "custom_comparator": bool(custom_cmd)}
 
     integrity = check_challenge_integrity(proj, runner=r)
     if not integrity["intact"]:
@@ -1202,10 +1261,32 @@ def start_comparator(
 
     done_evt = threading.Event()
 
-    # Launch `lake comparator` as a truly detached OS process (Windows DETACHED_PROCESS / POSIX setsid)
-    # so a short-lived Kanban CLI worker exiting after `wait_seconds` NEVER kills a long plain/paranoid run.
+    # Launch `lake comparator` (or an operator-configured local comparator_command override) as a detached
+    # OS process so a short-lived Kanban CLI worker exiting after `wait_seconds` never kills a long run.
     flag = "--paranoid" if mode == "paranoid" else ""
-    comparator_script = r"""
+    if custom_cmd:
+        comparator_script = r"""
+set -o pipefail
+export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"
+export RUST_MIN_STACK=134217728
+ulimit -s unlimited 2>/dev/null || true
+mkdir -p logs
+log="$1"
+mode="$2"
+ws="$3"
+custom_cmd="$4"
+echo "$$" > "${log}.pid"
+rc=0
+{
+  printf '[custom_comparator] running operator-configured comparator_command (mode=%s)\n' "$mode"
+  bash -c "$custom_cmd" _ "$mode" "$log" "$ws"
+} > "$log" 2>&1 || rc=$?
+printf '%s\n' "$rc" > "${log}.exit.tmp" && mv -f "${log}.exit.tmp" "${log}.exit"
+exit "$rc"
+"""
+        launch_args = [log_path, mode, ws, custom_cmd]
+    else:
+        comparator_script = r"""
 set -o pipefail
 export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"
 export RUST_MIN_STACK=134217728
@@ -1223,8 +1304,9 @@ fi
 printf '%s\n' "$rc" > "${log}.exit.tmp" && mv -f "${log}.exit.tmp" "${log}.exit"
 exit "$rc"
 """
+        launch_args = [log_path, flag]
     try:
-        r.spawn_detached_bash(comparator_script, args=[log_path, flag], cwd=ws)
+        r.spawn_detached_bash(comparator_script, args=launch_args, cwd=ws)
     except Exception as exc:
         store.finish_verification(
             verification_id=vid,
@@ -1236,7 +1318,7 @@ exit "$rc"
         )
         emit_event("verification.finished", {"project_id": project_id, "verification_id": vid})
         latest = store.get_verification(vid, db_path=db_path) or verif
-        return {"verification": latest, "already_running": False}
+        return {"verification": latest, "already_running": False, "custom_comparator": bool(custom_cmd)}
 
     base_timeout = max(60, int(r.config.comparator_timeout_seconds))
     effective_timeout = max(base_timeout, 14400) if mode == "paranoid" else base_timeout
@@ -1286,4 +1368,4 @@ exit "$rc"
         done_evt.wait(timeout=clamped_wait)
 
     latest = store.get_verification(vid, db_path=db_path) or verif
-    return {"verification": latest, "already_running": False}
+    return {"verification": latest, "already_running": False, "custom_comparator": bool(custom_cmd)}

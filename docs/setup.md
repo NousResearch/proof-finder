@@ -82,6 +82,10 @@ Configure under `plugins.entries.proof-finder.settings` (environment variables o
 | `lean_toolchain` | `PROOF_FINDER_LEAN_TOOLCHAIN` | `"leanprover/lean4:v4.35.0"` | Lean 4 toolchain used when bootstrapping `_base` |
 | `default_timeout_seconds` | — | `90` | Timeout for warm Lean LSP checks and goal queries |
 | `comparator_timeout_seconds` | — | `7200` | Timeout for async `lake comparator` runs (`--paranoid` allows at least `14400`) |
+| `lean_num_threads` | `PROOF_FINDER_LEAN_NUM_THREADS` | `0` | Optional `LEAN_NUM_THREADS` cap exported to Lean and Lake (`0` keeps Lake's default; useful on 16 GB hosts) |
+| `lake_build_args` | `PROOF_FINDER_LAKE_BUILD_ARGS` | `""` | Optional extra flags passed to `lake build` (e.g. `"--wfail"`) |
+| `extra_requires` | `PROOF_FINDER_EXTRA_REQUIRES` | `""` | Optional JSON/YAML list of extra Lake `[[require]]` deps (`{name, path}` or `{name, git, rev}`) for workspaces building on an existing library |
+| `comparator_command` | `PROOF_FINDER_COMPARATOR_COMMAND` | `""` | Optional operator-configured comparator wrapper (`$1=mode`, `$2=log_path`, `$3=workspace_path`; must exit `0` and emit a standalone `Your solution is okay!` verdict line to be accepted, and marks runs `custom_comparator: true`); leave empty for standard sandboxed `lake comparator` |
 | `paper_author_name` | `PROOF_FINDER_PAPER_AUTHOR` | `"Hermes Agent"` | Author name in Phase C LaTeX preambles and PDF metadata |
 | `paper_author_affiliation` | `PROOF_FINDER_PAPER_AFFILIATION` | `""` | Optional affiliation line in Phase C LaTeX preambles and PDF metadata |
 | `paper_referee_model` | `PROOF_FINDER_PAPER_REFEREE_MODEL` | `""` | Optional fallback cross-model referee ID for Phase C when none is set on the campaign |
