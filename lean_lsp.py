@@ -38,6 +38,7 @@ def _clean_rel_path(rel_path: str) -> str:
 @dataclass
 class _DocState:
     version: int = 0
+    is_open: bool = False
     text: str = ""
     diagnostics: list[dict[str, Any]] = field(default_factory=list)
     done_event: threading.Event = field(default_factory=threading.Event)
@@ -212,7 +213,7 @@ class LeanLspSession:
                 is_incremental = bool(params.get("isIncremental"))
                 with self._state_lock:
                     doc = self._docs.get(uri)
-                    if doc is not None and (ver is None or int(ver) == doc.version):
+                    if doc is not None and doc.is_open and (ver is None or int(ver) == doc.version):
                         if is_incremental:
                             doc.diagnostics.extend(incoming)
                         else:
@@ -245,13 +246,14 @@ class LeanLspSession:
     def _close_doc_under_sync_lock(self, uri: str, doc: _DocState) -> bool:
         """Close one open document while holding ``doc.sync_lock`` (never hold ``_state_lock`` on entry)."""
         with self._state_lock:
-            was_open = doc.version > 0
+            was_open = doc.is_open
             order = self._get_open_order_unlocked()
             if uri in order:
                 order.remove(uri)
             if not was_open:
                 return False
-            doc.version = 0
+            # Keep doc.version strictly monotonic across close/reopen cycles.
+            doc.is_open = False
             doc.completed_version = 0
             doc.text = ""
             doc.diagnostics = []
@@ -310,7 +312,7 @@ class LeanLspSession:
     def close_all_documents(self) -> int:
         """Close all open documents in this session (e.g. before ``lake build``) while keeping the server warm."""
         with self._state_lock:
-            snapshot = [(u, d) for u, d in self._docs.items() if d.version > 0]
+            snapshot = [(u, d) for u, d in self._docs.items() if d.is_open]
         closed = 0
         for uri, doc in snapshot:
             with doc.sync_lock:
@@ -342,20 +344,32 @@ class LeanLspSession:
         """Open or update ``doc`` while ``doc.sync_lock`` is already held."""
         t0 = time.monotonic()
         self.last_used = t0
+        cached = False
+        cached_diags: list[dict[str, Any]] = []
+        is_new = False
+        version = 0
         with self._state_lock:
-            if doc.version > 0 and doc.text == text and doc.completed_version == doc.version:
+            if doc.is_open and doc.text == text and doc.completed_version == doc.version:
                 self._touch_open_order_unlocked(uri)
-                elapsed_ms = int((time.monotonic() - t0) * 1000)
-                return uri, list(doc.diagnostics), elapsed_ms
-            is_new = doc.version == 0
-            version = doc.version + 1
-            doc.version = version
-            doc.text = text
-            doc.diagnostics = []
-            self._touch_open_order_unlocked(uri)
+                cached = True
+                cached_diags = list(doc.diagnostics)
+                need_evict = len(self._get_open_order_unlocked()) > self._max_open_limit()
+            else:
+                is_new = not doc.is_open
+                version = doc.version + 1
+                doc.version = version
+                doc.is_open = True
+                doc.text = text
+                doc.diagnostics = []
+                self._touch_open_order_unlocked(uri)
+                need_evict = len(self._get_open_order_unlocked()) > self._max_open_limit()
 
-        if is_new:
+        if need_evict:
             self._evict_lru_documents(exclude_uri=uri)
+
+        if cached:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            return uri, cached_diags, elapsed_ms
 
         try:
             if is_new:
@@ -387,7 +401,7 @@ class LeanLspSession:
         except Exception:
             if is_new:
                 with self._state_lock:
-                    doc.version = 0
+                    doc.is_open = False
                     doc.text = ""
                     order = self._get_open_order_unlocked()
                     if uri in order:
@@ -500,44 +514,55 @@ class LeanLspSession:
         timeout: float = 30.0,
     ) -> dict[str, Any]:
         """Query tactic goal, term goal, and optional hover at 1-indexed (line, character)."""
+        clean_path = _clean_rel_path(rel_path)
+        uri = self._uri_for(clean_path)
+        doc = self._get_or_create_doc(uri)
         self.last_used = time.monotonic()
-        if text is not None:
-            uri, _, _ = self.sync_document(rel_path, text, timeout=max(timeout, 60.0))
-        else:
-            uri = self._uri_for(rel_path)
-            with self._state_lock:
-                doc = self._docs.get(uri)
-                need_open = doc is None or doc.version == 0
-            if need_open:
-                disk_text = self.runner.read_text(f"{self.workspace_path}/{_clean_rel_path(rel_path)}")
-                uri, _, _ = self.sync_document(rel_path, disk_text, timeout=max(timeout, 60.0))
 
-        pos = {"line": max(0, int(line) - 1), "character": max(0, int(character) - 1)}
-        params = {"textDocument": {"uri": uri}, "position": pos}
-        goal_resp = self._request("$/lean/plainGoal", params, timeout=timeout)
-        term_resp = self._request("$/lean/plainTermGoal", params, timeout=timeout)
-
-        goal_result = goal_resp.get("result") or {}
-        term_result = term_resp.get("result") or {}
-        out: dict[str, Any] = {
-            "rel_path": _clean_rel_path(rel_path),
-            "line": int(line),
-            "col": int(character),
-            "goals": goal_result.get("goals") or [],
-            "rendered": goal_result.get("rendered") or "",
-            "term_goal": term_result.get("goal") or "",
-        }
-        if include_hover:
-            hover_resp = self._request("textDocument/hover", params, timeout=timeout)
-            hover_res = hover_resp.get("result") or {}
-            contents = hover_res.get("contents")
-            if isinstance(contents, dict):
-                out["hover"] = str(contents.get("value") or "")
-            elif isinstance(contents, str):
-                out["hover"] = contents
+        with doc.sync_lock:
+            if text is not None:
+                uri, _, _ = self._sync_document_locked(uri, doc, clean_path, text, timeout=max(timeout, 60.0))
             else:
-                out["hover"] = ""
-        return out
+                with self._state_lock:
+                    need_open = not doc.is_open
+                    need_evict = False
+                    if not need_open:
+                        self._touch_open_order_unlocked(uri)
+                        need_evict = len(self._get_open_order_unlocked()) > self._max_open_limit()
+                if need_open:
+                    disk_text = self.runner.read_text(f"{self.workspace_path}/{clean_path}")
+                    uri, _, _ = self._sync_document_locked(
+                        uri, doc, clean_path, disk_text, timeout=max(timeout, 60.0)
+                    )
+                elif need_evict:
+                    self._evict_lru_documents(exclude_uri=uri)
+
+            pos = {"line": max(0, int(line) - 1), "character": max(0, int(character) - 1)}
+            params = {"textDocument": {"uri": uri}, "position": pos}
+            goal_resp = self._request("$/lean/plainGoal", params, timeout=timeout)
+            term_resp = self._request("$/lean/plainTermGoal", params, timeout=timeout)
+
+            goal_result = goal_resp.get("result") or {}
+            term_result = term_resp.get("result") or {}
+            out: dict[str, Any] = {
+                "rel_path": clean_path,
+                "line": int(line),
+                "col": int(character),
+                "goals": goal_result.get("goals") or [],
+                "rendered": goal_result.get("rendered") or "",
+                "term_goal": term_result.get("goal") or "",
+            }
+            if include_hover:
+                hover_resp = self._request("textDocument/hover", params, timeout=timeout)
+                hover_res = hover_resp.get("result") or {}
+                contents = hover_res.get("contents")
+                if isinstance(contents, dict):
+                    out["hover"] = str(contents.get("value") or "")
+                elif isinstance(contents, str):
+                    out["hover"] = contents
+                else:
+                    out["hover"] = ""
+            return out
 
     def close(self) -> None:
         self._closed = True

@@ -234,3 +234,167 @@ def test_load_runner_config_reads_max_open_docs_env(pf_pkg, monkeypatch):
     assert runner_mod.load_runner_config().max_open_docs == 2
     monkeypatch.setenv("PROOF_FINDER_MAX_OPEN_DOCS", "0")
     assert runner_mod.load_runner_config().max_open_docs == 1
+
+
+def test_get_goal_touches_lru_and_holds_sync_lock_against_eviction(pf_pkg):
+    """get_goal updates LRU recency on reuse and prevents mid-query didClose under max_open_docs=1."""
+    lsp = importlib.import_module(f"{pf_pkg}.lean_lsp")
+
+    # Part 1: get_goal(text=None) touches LRU order so A survives eviction when C opens under max_open_docs=2.
+    sess = _make_mock_session(lsp, max_open_docs=2)
+    sent_lru: list[tuple[str, str]] = []
+
+    def fake_send_lru(payload):
+        uri = payload["params"]["textDocument"]["uri"]
+        sent_lru.append((payload["method"], uri.rsplit("/", 1)[-1]))
+
+    def fake_req_lru(method, params, timeout=30.0):
+        if method == "$/lean/plainGoal":
+            return {"result": {"goals": ["⊢ True"], "rendered": "⊢ True"}}
+        if method == "$/lean/plainTermGoal":
+            return {"result": {"goal": "True"}}
+        return {"result": None}
+
+    sess._send = fake_send_lru
+    sess._request = fake_req_lru
+
+    sess.check_code("src/A.lean", "theorem a : True := trivial")
+    sess.check_code("src/B.lean", "theorem b : True := trivial")
+    # Reusing already-open A via get_goal(text=None) must move A to MRU ahead of B.
+    g = sess.get_goal("src/A.lean", 1, 1)
+    assert g["goals"] == ["⊢ True"]
+    assert [u.rsplit("/", 1)[-1] for u in sess.open_documents()] == ["B.lean", "A.lean"]
+
+    # Opening C now evicts B, not A.
+    sess.check_code("src/C.lean", "theorem c : True := trivial")
+    assert ("textDocument/didClose", "B.lean") in sent_lru
+    assert ("textDocument/didClose", "A.lean") not in sent_lru
+    assert [u.rsplit("/", 1)[-1] for u in sess.open_documents()] == ["A.lean", "C.lean"]
+
+    # Part 2: Under max_open_docs=1, concurrent check_code(B) must NOT evict A while get_goal(A) is mid-RPC.
+    sess2 = _make_mock_session(lsp, max_open_docs=1)
+    events: list[tuple[str, str]] = []
+    in_goal_rpc = threading.Event()
+    release_goal_rpc = threading.Event()
+    b_finished = threading.Event()
+
+    def fake_send_race(payload):
+        uri = payload["params"]["textDocument"]["uri"]
+        events.append((payload["method"], uri.rsplit("/", 1)[-1]))
+
+    def fake_req_race(method, params, timeout=30.0):
+        if method == "$/lean/plainGoal":
+            in_goal_rpc.set()
+            assert release_goal_rpc.wait(timeout=3.0)
+            events.append(("plainGoal.done", params["textDocument"]["uri"].rsplit("/", 1)[-1]))
+            return {"result": {"goals": ["⊢ True"], "rendered": "⊢ True"}}
+        if method == "$/lean/plainTermGoal":
+            events.append(("plainTermGoal.done", params["textDocument"]["uri"].rsplit("/", 1)[-1]))
+            return {"result": {"goal": "True"}}
+        if method == "textDocument/hover":
+            events.append(("hover.done", params["textDocument"]["uri"].rsplit("/", 1)[-1]))
+            return {"result": {"contents": {"value": "True : Prop"}}}
+        return {"result": None}
+
+    sess2._send = fake_send_race
+    sess2._request = fake_req_race
+
+    sess2.check_code("src/A.lean", "theorem a : True := trivial")
+
+    goal_out: dict = {}
+
+    def run_goal_a():
+        goal_out["res"] = sess2.get_goal("src/A.lean", 1, 1, include_hover=True)
+
+    def run_check_b():
+        assert in_goal_rpc.wait(timeout=3.0)
+        sess2.check_code("src/B.lean", "theorem b : True := trivial")
+        b_finished.set()
+
+    t_goal = threading.Thread(target=run_goal_a)
+    t_check = threading.Thread(target=run_check_b)
+    t_goal.start()
+    t_check.start()
+
+    assert b_finished.wait(timeout=3.0)
+    # B finished while A was still inside plainGoal; A must NOT have received didClose!
+    assert ("textDocument/didClose", "A.lean") not in events
+    assert sess2._docs[sess2._uri_for("src/A.lean")].is_open is True
+
+    release_goal_rpc.set()
+    t_goal.join(timeout=3.0)
+    t_check.join(timeout=3.0)
+
+    assert goal_out["res"]["goals"] == ["⊢ True"]
+    assert goal_out["res"]["hover"] == "True : Prop"
+    # All three RPCs on A completed with zero mid-query didClose.
+    assert ("plainGoal.done", "A.lean") in events
+    assert ("plainTermGoal.done", "A.lean") in events
+    assert ("hover.done", "A.lean") in events
+    assert ("textDocument/didClose", "A.lean") not in events
+
+    # Once A is idle, a subsequent check on B reaps the deferred eviction cleanly.
+    sess2.check_code("src/B.lean", "theorem b : True := trivial")
+    assert ("textDocument/didClose", "A.lean") in events
+    assert [u.rsplit("/", 1)[-1] for u in sess2.open_documents()] == ["B.lean"]
+
+
+def test_doc_version_strictly_monotonic_across_close_reopen_cycles(pf_pkg):
+    """doc.version never resets to 0 or reuses prior numbers across didClose / didOpen cycles."""
+    lsp = importlib.import_module(f"{pf_pkg}.lean_lsp")
+    sess = _make_mock_session(lsp, max_open_docs=1)
+    sent: list[tuple[str, str, int | None]] = []
+
+    def fake_send(payload):
+        td = payload["params"]["textDocument"]
+        sent.append((payload["method"], td["uri"].rsplit("/", 1)[-1], td.get("version")))
+
+    sess._send = fake_send
+    sess._request = lambda method, params, timeout=30.0: {"result": None}
+
+    uri_a = sess._uri_for("src/A.lean")
+    sess.check_code("src/A.lean", "def a := 1")
+    sess.check_code("src/A.lean", "def a := 2")
+    assert sess._docs[uri_a].version == 2
+    assert sess._docs[uri_a].is_open is True
+
+    # Evict A by opening B, then reopen A.
+    sess.check_code("src/B.lean", "def b := 1")
+    assert sess._docs[uri_a].is_open is False
+    assert sess._docs[uri_a].version == 2
+
+    # Late publishDiagnostics for closed A must be ignored.
+    sess._handle_message(
+        {
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri_a,
+                "version": 2,
+                "diagnostics": [{"severity": 1, "message": "stale post-close"}],
+            },
+        }
+    )
+    assert sess._docs[uri_a].diagnostics == []
+
+    # Reopening A must use version 3 (not 1).
+    sess.check_code("src/A.lean", "def a := 1")
+    assert sess._docs[uri_a].is_open is True
+    assert sess._docs[uri_a].version == 3
+
+    # Explicit close + reopen must use version 4.
+    assert sess.close_document("src/A.lean") is True
+    assert sess.close_document("src/A.lean") is False
+    sess.check_code("src/A.lean", "def a := 3")
+    assert sess._docs[uri_a].version == 4
+
+    a_versions = [ver for method, name, ver in sent if name == "A.lean" and ver is not None]
+    assert a_versions == [1, 2, 3, 4]
+    a_methods = [method for method, name, _ in sent if name == "A.lean"]
+    assert a_methods == [
+        "textDocument/didOpen",
+        "textDocument/didChange",
+        "textDocument/didClose",
+        "textDocument/didOpen",
+        "textDocument/didClose",
+        "textDocument/didOpen",
+    ]
