@@ -22,6 +22,7 @@ from .lean_project import (
     submit_disproof,
     submit_lemma,
 )
+from .export import export_bundle
 from .runner import LeanRunner, load_runner_config
 from .search import search_declarations
 from . import store
@@ -662,6 +663,27 @@ def _handle_verify(args: dict[str, Any], **kwargs: Any) -> str:
         return _err(str(exc))
 
 
+def _handle_export_mathlib(args: dict[str, Any]) -> str:
+    try:
+        out_dir = str(args.get("out_dir") or "").strip()
+        if not out_dir:
+            return _err("`out_dir` is required: the bundle is written to disk for review.")
+        res = export_bundle(
+            project_id=str(args["project_id"]).strip(),
+            lemma_ref=str(args["lemma"]).strip(),
+            out_dir=out_dir,
+            docstring=str(args.get("docstring") or ""),
+            author=str(args.get("author") or ""),
+            namespace=str(args.get("namespace") or "").strip(),
+            imports=list(args.get("imports") or []) or None,
+            include_dependencies=bool(args.get("include_dependencies", True)),
+            allow_unverified=bool(args.get("allow_unverified", False)),
+        )
+        return _ok(res)
+    except Exception as exc:
+        return _err(str(exc))
+
+
 TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
     (
         "proof_propose_challenge",
@@ -989,6 +1011,52 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
             },
         },
         _handle_review_manuscript,
+    ),
+    (
+        "proof_export_mathlib",
+        {
+            "name": "proof_export_mathlib",
+            "description": (
+                "Turn a proved lemma into a Mathlib contribution bundle: a lint-gated `<Name>.lean` "
+                "(copyright header, docstring, dependencies), a machine-readable provenance record, "
+                "and a pull-request body containing the AI-disclosure block Mathlib requires. "
+                "Refuses to write when the lemma is unproved, contains `sorry`, carries non-standard "
+                "axioms, is not comparator-verified for the locked challenge, or violates Mathlib "
+                "naming conventions."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string", "description": "Project slug."},
+                    "lemma": {"type": "string", "description": "Lemma id or bare declaration name."},
+                    "out_dir": {"type": "string", "description": "Directory to write the bundle into."},
+                    "docstring": {
+                        "type": "string",
+                        "description": "Docstring for the declaration; describe the statement, not the proof.",
+                    },
+                    "author": {"type": "string", "description": "Copyright holder for the file header."},
+                    "namespace": {
+                        "type": "string",
+                        "description": "Optional Lean namespace, e.g. `Nat` or `Finset`.",
+                    },
+                    "imports": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Modules to import; defaults to `Mathlib`.",
+                    },
+                    "include_dependencies": {
+                        "type": "boolean",
+                        "description": "Include project lemmas the proof mentions, dependencies first (default true).",
+                    },
+                    "allow_unverified": {
+                        "type": "boolean",
+                        "description": "Preview without a comparator verdict; downgrades that gate to a warning (default false).",
+                    },
+                },
+                "required": ["project_id", "lemma", "out_dir", "docstring", "author"],
+            },
+        },
+        _handle_export_mathlib,
     ),
     (
         "proof_compile_blueprint",

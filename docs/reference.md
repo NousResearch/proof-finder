@@ -22,6 +22,7 @@ by `proof-finder`.
 | `proof_submit_lemma` | Write a proved module under `src/`, run locked `lake build` and `#print axioms`, and promote if clean |
 | `proof_submit_disproof` | Submit a formal Lean 4 counterexample/negation verified by a kernel contradiction bridge |
 | `proof_verify` | Start or poll an asynchronous `lake comparator` (`plain` or `paranoid`) verification run |
+| `proof_export_mathlib` | Export a proved lemma as a Mathlib contribution bundle (Lean file + provenance JSON + PR body with the AI-disclosure block); refuses on `sorry`, foreign axioms, unverified or badly named results |
 
 ## Bundled skill and UI surfaces
 
