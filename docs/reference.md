@@ -1,6 +1,6 @@
 # Tools and API reference
 
-Summary of the 15 agent tools, bundled worker skill, and Desktop/Gateway HTTP routes registered
+Summary of the 16 agent tools, bundled worker skill, and Desktop/Gateway HTTP routes registered
 by `proof-finder`.
 
 ## Agent tools
@@ -11,7 +11,8 @@ by `proof-finder`.
 | `proof_create_project` | Create a hardlinked Mathlib workspace, lock `Challenge.lean` by SHA-256, and register root theorems |
 | `proof_status` | List projects, return compact DAG/manuscript/attempt status, inspect one lemma, or read a project file |
 | `lean_check` | Elaborate Lean 4 code in the persistent warm LSP (supports project-less scratch mode for Phase 0) |
-| `lean_goal` | Inspect `$/lean/plainGoal`, term goal, and optional hover info at `(line, col)` |
+| `lean_goal` | Inspect `$/lean/plainGoal`, term goal, optional hover/code actions at `(line, col)`, or a multi-line goal trace via `end_line` |
+| `lean_attempts` | Test up to 20 candidate tactic replacements for `[start_line, end_line]` in memory in one warm LSP call |
 | `lean_search` | Ripgrep Mathlib and workspace `src/` for declaration signatures and exact `import` lines |
 | `math_python` | Run pure-Python numerical, symbolic, or SMT experiments inside a read-only networkless `bwrap` sandbox |
 | `proof_write_manuscript` | Create, revise, or supersede a Phase A proof manuscript (enforces max 2 active `drafting` manuscripts) |

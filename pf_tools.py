@@ -420,6 +420,7 @@ def _handle_lean_goal(args: dict[str, Any], **kwargs: Any) -> str:
         ws, rel_path, is_scratch = _resolve_workspace_and_path(args, runner=runner, allow_scratch=True, kwargs=kwargs)
         line = int(args["line"])
         col = int(args.get("col", 1))
+        end_line = int(args["end_line"]) if args.get("end_line") is not None else None
         code = args.get("code")
         if is_scratch and code is None:
             return _err("`code` is required when calling lean_goal without project_id (scratch mode).")
@@ -428,9 +429,39 @@ def _handle_lean_goal(args: dict[str, Any], **kwargs: Any) -> str:
             rel_path,
             line,
             col,
+            end_line=end_line,
             text=str(code) if code is not None else None,
             include_hover=bool(args.get("include_hover", False)),
+            include_code_actions=bool(args.get("include_code_actions", False)),
             timeout=float(args.get("timeout_seconds") or 30),
+        )
+        result["scratch"] = is_scratch
+        return _ok(result)
+    except Exception as exc:
+        return _err(str(exc))
+
+
+def _handle_lean_attempts(args: dict[str, Any], **kwargs: Any) -> str:
+    try:
+        runner = LeanRunner(load_runner_config())
+        ws, rel_path, is_scratch = _resolve_workspace_and_path(args, runner=runner, allow_scratch=True, kwargs=kwargs)
+        code = args.get("code")
+        if is_scratch and code is None:
+            return _err("`code` is required when calling lean_attempts without project_id (scratch mode).")
+        attempts = args.get("attempts")
+        if not isinstance(attempts, list) or not attempts:
+            return _err("`attempts` must be a non-empty list of candidate Lean replacement strings.")
+        timeout = float(args.get("timeout_seconds") or runner.config.default_timeout_seconds)
+        sess = get_lsp_pool().get(ws, runner=runner)
+        result = sess.try_attempts(
+            rel_path,
+            int(args["start_line"]),
+            int(args["end_line"]),
+            [str(a) for a in attempts],
+            text=str(code) if code is not None else None,
+            goal_line=int(args["goal_line"]) if args.get("goal_line") is not None else None,
+            goal_col=int(args["goal_col"]) if args.get("goal_col") is not None else None,
+            timeout=timeout,
         )
         result["scratch"] = is_scratch
         return _ok(result)
@@ -787,23 +818,60 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
         {
             "name": "lean_goal",
             "description": (
-                "Inspect the Lean 4 tactic goal state (`$/lean/plainGoal`), term goal, and optional hover type "
-                "at a 1-indexed (line, col) position in the warm LSP server. Omit project_id (and pass code) for scratch mode."
+                "Inspect the Lean 4 tactic goal state (`$/lean/plainGoal`), term goal, optional hover type, "
+                "and optional code actions (`exact?`/`apply?` 'Try this:' edits) at a 1-indexed (line, col) "
+                "position in the warm LSP server. Pass `end_line` to trace tactic goals after every non-blank "
+                "line in `[line, end_line]` in one call. Omit project_id (and pass code) for scratch mode."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string", "description": "Optional project slug (omit for scratch mode)."},
                     "rel_path": {"type": "string", "description": "Path under src/ (default src/Main.lean, or src/Scratch.lean in scratch mode)."},
-                    "line": {"type": "integer", "description": "1-indexed line number."},
-                    "col": {"type": "integer", "description": "1-indexed column number (default 1)."},
+                    "line": {"type": "integer", "description": "1-indexed line number (or start line when end_line is given)."},
+                    "col": {"type": "integer", "description": "1-indexed column number (default 1; ignored when end_line is given)."},
+                    "end_line": {"type": "integer", "description": "Optional 1-indexed inclusive end line to trace goals after every non-blank line in [line, end_line]."},
                     "code": {"type": "string", "description": "Lean source to sync before querying the goal (required in scratch mode)."},
                     "include_hover": {"type": "boolean", "description": "Also return textDocument/hover markdown (default false)."},
+                    "include_code_actions": {"type": "boolean", "description": "Also return resolved textDocument/codeAction suggestions such as 'Try this:' edits (default false)."},
+                    "timeout_seconds": {"type": "number", "description": "Optional timeout override."},
                 },
                 "required": ["line"],
             },
         },
         _handle_lean_goal,
+    ),
+    (
+        "lean_attempts",
+        {
+            "name": "lean_attempts",
+            "description": (
+                "Try multiple candidate tactic/code replacements for 1-indexed lines [start_line, end_line] "
+                "in memory inside the warm Lean LSP without modifying files on disk. Reuses elaboration snapshots "
+                "before start_line across all candidates, returns diagnostics and resulting tactic goals for every "
+                "attempt in one call, and restores the original document text afterwards."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string", "description": "Optional project slug (omit for scratch mode)."},
+                    "rel_path": {"type": "string", "description": "Path under src/ (default src/Main.lean, or src/Scratch.lean in scratch mode)."},
+                    "start_line": {"type": "integer", "description": "1-indexed inclusive start line to replace."},
+                    "end_line": {"type": "integer", "description": "1-indexed inclusive end line to replace."},
+                    "attempts": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Candidate replacement blocks (up to 20), each possibly multi-line.",
+                    },
+                    "code": {"type": "string", "description": "Base Lean source (required in scratch mode; uses open doc or disk file if omitted in project mode)."},
+                    "goal_line": {"type": "integer", "description": "Optional 1-indexed line where resulting goals are queried (defaults to end of replacement)."},
+                    "goal_col": {"type": "integer", "description": "Optional 1-indexed column where resulting goals are queried."},
+                    "timeout_seconds": {"type": "number", "description": "Optional timeout override."},
+                },
+                "required": ["start_line", "end_line", "attempts"],
+            },
+        },
+        _handle_lean_attempts,
     ),
     (
         "lean_search",

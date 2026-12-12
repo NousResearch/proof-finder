@@ -33,6 +33,167 @@ def _clean_rel_path(rel_path: str) -> str:
     return "/".join(parts)
 
 
+def _codepoint_col_to_utf16(line_text: str, col_1based: int) -> int:
+    """Convert a 1-based Unicode character column into a 0-based LSP UTF-16 code-unit offset."""
+    idx = max(0, min(int(col_1based) - 1, len(line_text)))
+    return len(line_text[:idx].encode("utf-16-le")) // 2
+
+
+def _utf16_col_to_codepoint(line_text: str, utf16_col_0based: int) -> int:
+    """Convert a 0-based LSP UTF-16 code-unit offset into a 1-based Unicode character column."""
+    target = max(0, int(utf16_col_0based))
+    units = 0
+    for i, ch in enumerate(line_text):
+        if units >= target:
+            return i + 1
+        units += 2 if ord(ch) > 0xFFFF else 1
+    return len(line_text) + 1
+
+
+def _normalize_replacement(replacement: str) -> str:
+    """Normalize line endings and strip trailing newlines from a line-range replacement."""
+    return str(replacement).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+
+
+def _replace_lines(text: str, start_line: int, end_line: int, replacement: str) -> str:
+    """Replace 1-based inclusive lines ``[start_line, end_line]`` in ``text`` with ``replacement``."""
+    lines = text.split("\n")
+    s = int(start_line)
+    e = int(end_line)
+    if s < 1 or e < s:
+        raise ValueError(f"Invalid line range [{s}, {e}]: require 1 <= start_line <= end_line.")
+    if s > len(lines) + 1:
+        raise ValueError(f"start_line {s} exceeds document length ({len(lines)} lines).")
+    norm = _normalize_replacement(replacement)
+    head = lines[: s - 1]
+    tail = lines[e:]
+    return "\n".join(head + norm.split("\n") + tail)
+
+
+def _format_diagnostics(
+    raw_diags: list[dict[str, Any]],
+    *,
+    doc_text: str = "",
+    focus_range: Optional[tuple[int, int]] = None,
+) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Normalize raw LSP diagnostics into 1-based line/col entries plus whole-document counts.
+
+    When ``focus_range=(start_line, end_line)`` is given, include every diagnostic whose range
+    overlaps ``[start_line, end_line]`` OR any error / ``sorry`` diagnostic anywhere in the file
+    (such as theorem-level ``declaration uses 'sorry'`` warnings or ``by``-anchored errors), so
+    ``ok=False`` / ``error_count>0`` / ``sorry_count>0`` never hides the responsible diagnostics.
+    """
+    lines = doc_text.split("\n") if doc_text else []
+    formatted: list[dict[str, Any]] = []
+    error_count = 0
+    warning_count = 0
+    sorry_count = 0
+    fs, fe = (int(focus_range[0]), int(focus_range[1])) if focus_range is not None else (1, 0)
+    for d in raw_diags:
+        if d.get("isSilent"):
+            continue
+        sev = int(d.get("severity") or 1)
+        msg = str(d.get("message") or "").strip()
+        rng = d.get("range") or {}
+        start = rng.get("start") or {}
+        end = rng.get("end") or {}
+        s_line0 = int(start.get("line", 0))
+        e_line0 = int(end.get("line", 0))
+        s_char = int(start.get("character", 0))
+        e_char = int(end.get("character", 0))
+        s_col = _utf16_col_to_codepoint(lines[s_line0], s_char) if 0 <= s_line0 < len(lines) else s_char + 1
+        e_col = _utf16_col_to_codepoint(lines[e_line0], e_char) if 0 <= e_line0 < len(lines) else e_char + 1
+        s_line = s_line0 + 1
+        e_line = max(s_line, e_line0 + 1)
+        is_error = sev == 1
+        is_sorry = bool(_SORRY_DIAG_RE.search(msg))
+        if is_error:
+            error_count += 1
+        elif sev == 2:
+            warning_count += 1
+        if is_sorry:
+            sorry_count += 1
+        include = True
+        if focus_range is not None:
+            overlaps = e_line >= fs and s_line <= fe
+            include = overlaps or is_error or is_sorry
+        if include:
+            formatted.append(
+                {
+                    "severity": sev,
+                    "severity_name": _SEVERITY_NAMES.get(sev, "info"),
+                    "line": s_line,
+                    "col": s_col,
+                    "end_line": e_line,
+                    "end_col": e_col,
+                    "message": msg,
+                }
+            )
+    if focus_range is not None:
+        formatted.sort(
+            key=lambda item: (
+                0 if (item["severity"] == 1 or _SORRY_DIAG_RE.search(item["message"])) else 1,
+                0 if (item["end_line"] >= fs and item["line"] <= fe) else 1,
+                item["line"],
+                item["col"],
+            )
+        )
+    return formatted, error_count, warning_count, sorry_count
+
+
+def _extract_code_action_edits(
+    edit_obj: Any,
+    doc_text: str,
+    *,
+    target_uri: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Flatten LSP WorkspaceEdit (`documentChanges` or `changes`) into deduplicated 1-based edits."""
+    if not isinstance(edit_obj, dict):
+        return []
+    raw_edits: list[dict[str, Any]] = []
+    doc_changes = edit_obj.get("documentChanges")
+    if isinstance(doc_changes, list):
+        for dc in doc_changes:
+            if not isinstance(dc, dict) or not isinstance(dc.get("edits"), list):
+                continue
+            td = dc.get("textDocument")
+            dc_uri = td.get("uri") if isinstance(td, dict) else None
+            if target_uri is not None and dc_uri is not None and str(dc_uri) != target_uri:
+                continue
+            raw_edits.extend(e for e in dc["edits"] if isinstance(e, dict))
+    changes = edit_obj.get("changes")
+    if isinstance(changes, dict):
+        for edit_uri, edits in changes.items():
+            if target_uri is not None and str(edit_uri) != target_uri:
+                continue
+            if isinstance(edits, list):
+                raw_edits.extend(e for e in edits if isinstance(e, dict))
+
+    lines = doc_text.split("\n") if doc_text else []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[int, int, int, int, str]] = set()
+    for e in raw_edits:
+        rng = e.get("range") or {}
+        s = rng.get("start") or {}
+        t = rng.get("end") or {}
+        sl0 = int(s.get("line", 0))
+        tl0 = int(t.get("line", 0))
+        sc0 = int(s.get("character", 0))
+        tc0 = int(t.get("character", 0))
+        item = {
+            "start_line": sl0 + 1,
+            "start_col": _utf16_col_to_codepoint(lines[sl0], sc0) if 0 <= sl0 < len(lines) else sc0 + 1,
+            "end_line": tl0 + 1,
+            "end_col": _utf16_col_to_codepoint(lines[tl0], tc0) if 0 <= tl0 < len(lines) else tc0 + 1,
+            "new_text": str(e.get("newText") or ""),
+        }
+        key = (item["start_line"], item["start_col"], item["end_line"], item["end_col"], item["new_text"])
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
 @dataclass
 class _DocState:
     version: int = 0
@@ -205,112 +366,101 @@ class LeanLspSession:
         clean = _clean_rel_path(rel_path)
         return f"file://{self.workspace_path}/{clean}"
 
-    def sync_document(self, rel_path: str, text: str, timeout: float = 90.0) -> tuple[str, list[dict[str, Any]], int]:
-        """Open or update a document and block via ``textDocument/waitForDiagnostics`` until version finishes."""
-        t0 = time.monotonic()
-        self.last_used = t0
-        uri = self._uri_for(rel_path)
+    def _get_or_create_doc(self, uri: str) -> _DocState:
         with self._state_lock:
             doc = self._docs.get(uri)
             if doc is None:
                 doc = _DocState()
                 self._docs[uri] = doc
+            return doc
+
+    def _sync_document_locked(
+        self,
+        uri: str,
+        doc: _DocState,
+        rel_path: str,
+        text: str,
+        timeout: float = 90.0,
+    ) -> tuple[str, list[dict[str, Any]], int]:
+        """Open or update ``doc`` while ``doc.sync_lock`` is already held."""
+        t0 = time.monotonic()
+        self.last_used = t0
+        with self._state_lock:
+            if doc.version > 0 and doc.text == text and doc.completed_version == doc.version:
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                return uri, list(doc.diagnostics), elapsed_ms
+            is_new = doc.version == 0
+            version = doc.version + 1
+            doc.version = version
+            doc.text = text
+            doc.diagnostics = []
+
+        try:
+            if is_new:
+                self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didOpen",
+                        "params": {
+                            "textDocument": {
+                                "uri": uri,
+                                "languageId": "lean4",
+                                "version": version,
+                                "text": text,
+                            }
+                        },
+                    }
+                )
+            else:
+                self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didChange",
+                        "params": {
+                            "textDocument": {"uri": uri, "version": version},
+                            "contentChanges": [{"text": text}],
+                        },
+                    }
+                )
+        except Exception:
+            if is_new:
+                with self._state_lock:
+                    doc.version = 0
+                    doc.text = ""
+            raise
+
+        try:
+            self._request(
+                "textDocument/waitForDiagnostics",
+                {"uri": uri, "version": version},
+                timeout=timeout,
+            )
+        except concurrent.futures.TimeoutError as exc:
+            raise TimeoutError(f"Lean LSP elaboration timed out after {timeout:.0f}s for {rel_path}") from exc
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if not self.alive:
+            raise RuntimeError(f"Lean LSP server exited while checking {rel_path}")
+        with self._state_lock:
+            if doc.version == version:
+                doc.completed_version = version
+            diags = list(doc.diagnostics)
+        return uri, diags, elapsed_ms
+
+    def sync_document(self, rel_path: str, text: str, timeout: float = 90.0) -> tuple[str, list[dict[str, Any]], int]:
+        """Open or update a document and block via ``textDocument/waitForDiagnostics`` until version finishes."""
+        uri = self._uri_for(rel_path)
+        doc = self._get_or_create_doc(uri)
 
         # Serialize open/change/wait per document URI so concurrent calls on the same file
         # never send didChange before didOpen or cross-contaminate diagnostics/cache state,
         # while checks on distinct files remain parallel.
         with doc.sync_lock:
-            with self._state_lock:
-                if doc.version > 0 and doc.text == text and doc.completed_version == doc.version:
-                    elapsed_ms = int((time.monotonic() - t0) * 1000)
-                    return uri, list(doc.diagnostics), elapsed_ms
-                is_new = doc.version == 0
-                version = doc.version + 1
-                doc.version = version
-                doc.text = text
-                doc.diagnostics = []
-
-            try:
-                if is_new:
-                    self._send(
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "textDocument/didOpen",
-                            "params": {
-                                "textDocument": {
-                                    "uri": uri,
-                                    "languageId": "lean4",
-                                    "version": version,
-                                    "text": text,
-                                }
-                            },
-                        }
-                    )
-                else:
-                    self._send(
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "textDocument/didChange",
-                            "params": {
-                                "textDocument": {"uri": uri, "version": version},
-                                "contentChanges": [{"text": text}],
-                            },
-                        }
-                    )
-            except Exception:
-                if is_new:
-                    with self._state_lock:
-                        doc.version = 0
-                        doc.text = ""
-                raise
-
-            try:
-                self._request(
-                    "textDocument/waitForDiagnostics",
-                    {"uri": uri, "version": version},
-                    timeout=timeout,
-                )
-            except concurrent.futures.TimeoutError as exc:
-                raise TimeoutError(f"Lean LSP elaboration timed out after {timeout:.0f}s for {rel_path}") from exc
-
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
-            if not self.alive:
-                raise RuntimeError(f"Lean LSP server exited while checking {rel_path}")
-            with self._state_lock:
-                if doc.version == version:
-                    doc.completed_version = version
-                diags = list(doc.diagnostics)
-            return uri, diags, elapsed_ms
+            return self._sync_document_locked(uri, doc, rel_path, text, timeout=timeout)
 
     def check_code(self, rel_path: str, text: str, timeout: float = 90.0) -> dict[str, Any]:
         uri, raw_diags, elapsed_ms = self.sync_document(rel_path, text, timeout=timeout)
-        formatted: list[dict[str, Any]] = []
-        error_count = 0
-        warning_count = 0
-        sorry_count = 0
-        for d in raw_diags:
-            sev = int(d.get("severity") or 1)
-            msg = str(d.get("message") or "").strip()
-            rng = d.get("range") or {}
-            start = rng.get("start") or {}
-            end = rng.get("end") or {}
-            if sev == 1:
-                error_count += 1
-            elif sev == 2:
-                warning_count += 1
-            if _SORRY_DIAG_RE.search(msg):
-                sorry_count += 1
-            formatted.append(
-                {
-                    "severity": sev,
-                    "severity_name": _SEVERITY_NAMES.get(sev, "info"),
-                    "line": int(start.get("line", 0)) + 1,
-                    "col": int(start.get("character", 0)) + 1,
-                    "end_line": int(end.get("line", 0)) + 1,
-                    "end_col": int(end.get("character", 0)) + 1,
-                    "message": msg,
-                }
-            )
+        formatted, error_count, warning_count, sorry_count = _format_diagnostics(raw_diags, doc_text=text)
         return {
             "rel_path": _clean_rel_path(rel_path),
             "ok": error_count == 0 and sorry_count == 0,
@@ -322,55 +472,290 @@ class LeanLspSession:
             "elapsed_ms": elapsed_ms,
         }
 
+    def _ensure_document_text_locked(
+        self,
+        uri: str,
+        doc: _DocState,
+        rel_path: str,
+        *,
+        text: Optional[str] = None,
+        timeout: float = 60.0,
+    ) -> tuple[str, str, list[dict[str, Any]]]:
+        """Ensure ``doc`` is open in the LSP while ``doc.sync_lock`` is held."""
+        if text is not None:
+            uri, diags, _ = self._sync_document_locked(uri, doc, rel_path, text, timeout=timeout)
+            return uri, text, diags
+        with self._state_lock:
+            if doc.version > 0:
+                return uri, doc.text, list(doc.diagnostics)
+        disk_text = self.runner.read_text(f"{self.workspace_path}/{_clean_rel_path(rel_path)}")
+        uri, diags, _ = self._sync_document_locked(uri, doc, rel_path, disk_text, timeout=timeout)
+        return uri, disk_text, diags
+
+    def _lsp_position(self, doc_text: str, line_1based: int, col_1based: int) -> dict[str, int]:
+        lines = doc_text.split("\n")
+        l0 = max(0, int(line_1based) - 1)
+        line_str = lines[l0] if l0 < len(lines) else ""
+        return {"line": l0, "character": _codepoint_col_to_utf16(line_str, col_1based)}
+
+    def _query_code_actions(
+        self,
+        uri: str,
+        doc_text: str,
+        raw_diags: list[dict[str, Any]],
+        pos: dict[str, int],
+        *,
+        timeout: float = 30.0,
+    ) -> list[dict[str, Any]]:
+        line0 = pos["line"]
+        overlapping = [
+            d
+            for d in raw_diags
+            if int(((d.get("range") or {}).get("start") or {}).get("line", -1)) <= line0
+            <= int(((d.get("range") or {}).get("end") or {}).get("line", -1))
+        ]
+        params = {
+            "textDocument": {"uri": uri},
+            "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": overlapping},
+        }
+        resp = self._request("textDocument/codeAction", params, timeout=timeout)
+        raw_actions = resp.get("result")
+        if not isinstance(raw_actions, list):
+            return []
+        actions: list[dict[str, Any]] = []
+        for item in raw_actions[:12]:
+            if not isinstance(item, dict):
+                continue
+            resolved = item
+            if "edit" not in item and "data" in item:
+                try:
+                    res_resp = self._request("codeAction/resolve", item, timeout=timeout)
+                    if isinstance(res_resp.get("result"), dict):
+                        resolved = res_resp["result"]
+                except Exception:
+                    resolved = item
+            actions.append(
+                {
+                    "title": str(resolved.get("title") or "(untitled)"),
+                    "kind": str(resolved.get("kind") or ""),
+                    "edits": _extract_code_action_edits(resolved.get("edit"), doc_text, target_uri=uri),
+                }
+            )
+        return actions
+
     def get_goal(
         self,
         rel_path: str,
         line: int,
         character: int,
         *,
+        end_line: Optional[int] = None,
         text: Optional[str] = None,
         include_hover: bool = False,
+        include_code_actions: bool = False,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
-        """Query tactic goal, term goal, and optional hover at 1-indexed (line, character)."""
+        """Query tactic goal, term goal, optional hover/code actions, or a multi-line goal trace."""
+        s = int(line)
+        c = int(character)
+        if s < 1:
+            raise ValueError("line must be >= 1")
+        if c < 1:
+            raise ValueError("col must be >= 1")
+        e_req: Optional[int] = None
+        if end_line is not None:
+            e_req = int(end_line)
+            if e_req < s:
+                raise ValueError("end_line must be >= line")
+
         self.last_used = time.monotonic()
-        if text is not None:
-            uri, _, _ = self.sync_document(rel_path, text, timeout=max(timeout, 60.0))
-        else:
-            uri = self._uri_for(rel_path)
-            with self._state_lock:
-                doc = self._docs.get(uri)
-                need_open = doc is None or doc.version == 0
-            if need_open:
-                disk_text = self.runner.read_text(f"{self.workspace_path}/{_clean_rel_path(rel_path)}")
-                uri, _, _ = self.sync_document(rel_path, disk_text, timeout=max(timeout, 60.0))
+        uri = self._uri_for(rel_path)
+        doc = self._get_or_create_doc(uri)
+        with doc.sync_lock:
+            uri, doc_text, raw_diags = self._ensure_document_text_locked(
+                uri, doc, rel_path, text=text, timeout=max(timeout, 60.0)
+            )
 
-        pos = {"line": max(0, int(line) - 1), "character": max(0, int(character) - 1)}
-        params = {"textDocument": {"uri": uri}, "position": pos}
-        goal_resp = self._request("$/lean/plainGoal", params, timeout=timeout)
-        term_resp = self._request("$/lean/plainTermGoal", params, timeout=timeout)
+            if e_req is not None:
+                lines = doc_text.split("\n")
+                e = min(e_req, max(len(lines), s), s + 59)
+                steps: list[dict[str, Any]] = []
+                for lno in range(s, e + 1):
+                    line_str = lines[lno - 1] if lno <= len(lines) else ""
+                    if not line_str.strip():
+                        continue
+                    pos = self._lsp_position(doc_text, lno, len(line_str) + 1)
+                    goal_resp = self._request(
+                        "$/lean/plainGoal", {"textDocument": {"uri": uri}, "position": pos}, timeout=timeout
+                    )
+                    goal_result = goal_resp.get("result") or {}
+                    steps.append(
+                        {
+                            "line": lno,
+                            "text": line_str.strip(),
+                            "goals": goal_result.get("goals") or [],
+                            "rendered": goal_result.get("rendered") or "",
+                        }
+                    )
+                return {
+                    "rel_path": _clean_rel_path(rel_path),
+                    "start_line": s,
+                    "end_line": e,
+                    "steps": steps,
+                }
 
-        goal_result = goal_resp.get("result") or {}
-        term_result = term_resp.get("result") or {}
-        out: dict[str, Any] = {
+            pos = self._lsp_position(doc_text, s, c)
+            params = {"textDocument": {"uri": uri}, "position": pos}
+            goal_resp = self._request("$/lean/plainGoal", params, timeout=timeout)
+            term_resp = self._request("$/lean/plainTermGoal", params, timeout=timeout)
+
+            goal_result = goal_resp.get("result") or {}
+            term_result = term_resp.get("result") or {}
+            out: dict[str, Any] = {
+                "rel_path": _clean_rel_path(rel_path),
+                "line": s,
+                "col": c,
+                "goals": goal_result.get("goals") or [],
+                "rendered": goal_result.get("rendered") or "",
+                "term_goal": term_result.get("goal") or "",
+            }
+            if include_hover:
+                hover_resp = self._request("textDocument/hover", params, timeout=timeout)
+                hover_res = hover_resp.get("result") or {}
+                contents = hover_res.get("contents")
+                if isinstance(contents, dict):
+                    out["hover"] = str(contents.get("value") or "")
+                elif isinstance(contents, str):
+                    out["hover"] = contents
+                else:
+                    out["hover"] = ""
+            if include_code_actions:
+                out["code_actions"] = self._query_code_actions(uri, doc_text, raw_diags, pos, timeout=timeout)
+            return out
+
+    def try_attempts(
+        self,
+        rel_path: str,
+        start_line: int,
+        end_line: int,
+        attempts: list[str],
+        *,
+        text: Optional[str] = None,
+        goal_line: Optional[int] = None,
+        goal_col: Optional[int] = None,
+        timeout: float = 90.0,
+    ) -> dict[str, Any]:
+        """Try multiple in-memory replacements for 1-based lines ``[start_line, end_line]`` without touching disk.
+
+        Reuses Lean's incremental elaboration snapshots before ``start_line`` across all candidates and
+        restores the original document text in the LSP afterwards, holding ``doc.sync_lock`` across the
+        whole batch so concurrent same-URI callers never observe a temporary candidate buffer.
+        """
+        if not isinstance(attempts, list) or not attempts:
+            raise ValueError("attempts must be a non-empty list of candidate Lean text replacements.")
+        if len(attempts) > 20:
+            raise ValueError("At most 20 attempts may be evaluated in a single lean_attempts call.")
+        s = int(start_line)
+        e = int(end_line)
+        if s < 1 or e < s:
+            raise ValueError(f"Invalid line range [{s}, {e}]: require 1 <= start_line <= end_line.")
+        if goal_line is not None and int(goal_line) < 1:
+            raise ValueError("goal_line must be >= 1")
+        if goal_col is not None and int(goal_col) < 1:
+            raise ValueError("goal_col must be >= 1")
+
+        t_total = time.monotonic()
+        self.last_used = t_total
+        uri = self._uri_for(rel_path)
+        doc = self._get_or_create_doc(uri)
+        results: list[dict[str, Any]] = []
+        best_index: Optional[int] = None
+
+        with doc.sync_lock:
+            uri, original, _ = self._ensure_document_text_locked(uri, doc, rel_path, text=text, timeout=timeout)
+            try:
+                for idx, raw_alt in enumerate(attempts):
+                    alt = _normalize_replacement(raw_alt)
+                    alt_lines = alt.split("\n")
+                    preview = (alt_lines[0] if alt_lines else "").strip()[:120]
+                    e_new = s + len(alt_lines) - 1
+                    default_gl = e_new
+                    default_gc = len(alt_lines[-1]) + 1
+                    gl = int(goal_line) if goal_line is not None else default_gl
+                    gc = int(goal_col) if goal_col is not None else default_gc
+                    candidate_text = _replace_lines(original, s, e, alt)
+                    t_cand = time.monotonic()
+                    try:
+                        uri, raw_diags, elapsed_ms = self._sync_document_locked(
+                            uri, doc, rel_path, candidate_text, timeout=timeout
+                        )
+                        formatted, error_count, warning_count, sorry_count = _format_diagnostics(
+                            raw_diags, doc_text=candidate_text, focus_range=(s, e_new)
+                        )
+                        pos = self._lsp_position(candidate_text, gl, gc)
+                        goal_resp = self._request(
+                            "$/lean/plainGoal",
+                            {"textDocument": {"uri": uri}, "position": pos},
+                            timeout=min(timeout, 30.0),
+                        )
+                    except (TimeoutError, concurrent.futures.TimeoutError) as exc:
+                        results.append(
+                            {
+                                "index": idx,
+                                "preview": preview,
+                                "ok": False,
+                                "compiles": False,
+                                "timed_out": True,
+                                "error": str(exc) or f"Attempt {idx} timed out",
+                                "error_count": 0,
+                                "warning_count": 0,
+                                "sorry_count": 0,
+                                "diagnostics": [],
+                                "goal_line": gl,
+                                "goals": [],
+                                "rendered": "",
+                                "elapsed_ms": int((time.monotonic() - t_cand) * 1000),
+                            }
+                        )
+                        continue
+                    goal_result = goal_resp.get("result") or {}
+                    ok = error_count == 0 and sorry_count == 0
+                    if ok and best_index is None:
+                        best_index = idx
+                    results.append(
+                        {
+                            "index": idx,
+                            "preview": preview,
+                            "ok": ok,
+                            "compiles": error_count == 0,
+                            "timed_out": False,
+                            "error_count": error_count,
+                            "warning_count": warning_count,
+                            "sorry_count": sorry_count,
+                            "diagnostics": formatted[:12],
+                            "goal_line": gl,
+                            "goals": goal_result.get("goals") or [],
+                            "rendered": goal_result.get("rendered") or "",
+                            "elapsed_ms": elapsed_ms,
+                        }
+                    )
+            finally:
+                if self.alive:
+                    try:
+                        self._sync_document_locked(uri, doc, rel_path, original, timeout=timeout)
+                    except Exception:
+                        logger.debug("Failed to restore original text in LSP after lean_attempts", exc_info=True)
+
+        return {
             "rel_path": _clean_rel_path(rel_path),
-            "line": int(line),
-            "col": int(character),
-            "goals": goal_result.get("goals") or [],
-            "rendered": goal_result.get("rendered") or "",
-            "term_goal": term_result.get("goal") or "",
+            "start_line": s,
+            "end_line": e,
+            "attempt_count": len(results),
+            "best_index": best_index,
+            "results": results,
+            "elapsed_ms": int((time.monotonic() - t_total) * 1000),
         }
-        if include_hover:
-            hover_resp = self._request("textDocument/hover", params, timeout=timeout)
-            hover_res = hover_resp.get("result") or {}
-            contents = hover_res.get("contents")
-            if isinstance(contents, dict):
-                out["hover"] = str(contents.get("value") or "")
-            elif isinstance(contents, str):
-                out["hover"] = contents
-            else:
-                out["hover"] = ""
-        return out
 
     def close(self) -> None:
         self._closed = True
