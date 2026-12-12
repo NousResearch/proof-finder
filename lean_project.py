@@ -69,6 +69,7 @@ def _run_locked_lake_build(
         'fi\n'
     )
     with _workspace_build_lock(ws):
+        get_lsp_pool().close_workspace_documents(ws)
         return r.run_bash(script, args=modules, cwd=ws, timeout=timeout)
 
 

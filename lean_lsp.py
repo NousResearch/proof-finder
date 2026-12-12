@@ -1,4 +1,4 @@
-"""Persistent warm Lean 4 LSP server pool (``lake env lean --server``).
+"""Persistent warm Lean 4 LSP server pool (``lake serve``).
 
 Keeps Mathlib loaded in RAM across incremental edits so ``lean_check``, ``lean_goal``,
 and ``hover`` return in ~0.2-2 seconds after the initial import.
@@ -22,7 +22,9 @@ from .runner import LeanRunner, load_runner_config
 logger = logging.getLogger(__name__)
 
 _SORRY_DIAG_RE = re.compile(r"declaration uses [`']sorry[`']|\bsorryAx\b", re.IGNORECASE)
+_STALE_IMPORTS_BANNER = "Imports are out of date"
 _SEVERITY_NAMES = {1: "error", 2: "warning", 3: "info", 4: "hint"}
+_DEFAULT_MAX_OPEN_DOCS = 4
 
 
 def _clean_rel_path(rel_path: str) -> str:
@@ -36,6 +38,7 @@ def _clean_rel_path(rel_path: str) -> str:
 @dataclass
 class _DocState:
     version: int = 0
+    is_open: bool = False
     text: str = ""
     diagnostics: list[dict[str, Any]] = field(default_factory=list)
     done_event: threading.Event = field(default_factory=threading.Event)
@@ -44,9 +47,9 @@ class _DocState:
 
 
 class LeanLspSession:
-    """One persistent ``lake env lean --server`` process bound to a workspace."""
+    """One persistent ``lake serve`` process bound to a workspace."""
 
-    def __init__(self, workspace_path: str, runner: LeanRunner):
+    def __init__(self, workspace_path: str, runner: LeanRunner, *, max_open_docs: Optional[int] = None):
         self.workspace_path = workspace_path.rstrip("/")
         self.runner = runner
         self.last_used = time.monotonic()
@@ -55,11 +58,15 @@ class LeanLspSession:
         self._next_id = 1
         self._pending: dict[int, concurrent.futures.Future[dict[str, Any]]] = {}
         self._docs: dict[str, _DocState] = {}
+        self._open_order: list[str] = []
+        cfg_max = getattr(getattr(runner, "config", None), "max_open_docs", _DEFAULT_MAX_OPEN_DOCS)
+        self._max_open_docs = max(1, int(max_open_docs if max_open_docs is not None else cfg_max))
         self._closed = False
         self._stderr_tail: list[str] = []
 
         self._proc = self.runner.spawn_bash(
-            'export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"\nexec lake env lean --server',
+            'export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"\n'
+            'exec lake serve -- -Dserver.reportDelayMs=0',
             cwd=self.workspace_path,
         )
         self._reader = threading.Thread(target=self._read_loop, name="lean-lsp-reader", daemon=True)
@@ -115,7 +122,13 @@ class LeanLspSession:
             {
                 "processId": None,
                 "rootUri": f"file://{self.workspace_path}",
-                "capabilities": {},
+                "initializationOptions": {"hasWidgets": False},
+                "capabilities": {
+                    "lean": {
+                        "incrementalDiagnosticSupport": True,
+                        "silentDiagnosticSupport": True,
+                    }
+                },
             },
             timeout=60.0,
         )
@@ -196,99 +209,267 @@ class LeanLspSession:
             uri = params.get("uri")
             ver = params.get("version")
             if uri:
+                incoming = list(params.get("diagnostics") or [])
+                is_incremental = bool(params.get("isIncremental"))
                 with self._state_lock:
                     doc = self._docs.get(uri)
-                    if doc is not None and (ver is None or int(ver) == doc.version):
-                        doc.diagnostics = list(params.get("diagnostics") or [])
+                    if doc is not None and doc.is_open and (ver is None or int(ver) == doc.version):
+                        if is_incremental:
+                            doc.diagnostics.extend(incoming)
+                        else:
+                            doc.diagnostics = incoming
 
     def _uri_for(self, rel_path: str) -> str:
         clean = _clean_rel_path(rel_path)
         return f"file://{self.workspace_path}/{clean}"
 
-    def sync_document(self, rel_path: str, text: str, timeout: float = 90.0) -> tuple[str, list[dict[str, Any]], int]:
-        """Open or update a document and block via ``textDocument/waitForDiagnostics`` until version finishes."""
-        t0 = time.monotonic()
-        self.last_used = t0
+    def _get_open_order_unlocked(self) -> list[str]:
+        order = getattr(self, "_open_order", None)
+        if order is None:
+            order = []
+            self._open_order = order
+        return order
+
+    def _max_open_limit(self) -> int:
+        raw = getattr(self, "_max_open_docs", None)
+        if raw is not None:
+            return max(1, int(raw))
+        cfg = getattr(getattr(self, "runner", None), "config", None)
+        return max(1, int(getattr(cfg, "max_open_docs", _DEFAULT_MAX_OPEN_DOCS)))
+
+    def _touch_open_order_unlocked(self, uri: str) -> None:
+        order = self._get_open_order_unlocked()
+        if uri in order:
+            order.remove(uri)
+        order.append(uri)
+
+    def _close_doc_under_sync_lock(self, uri: str, doc: _DocState) -> bool:
+        """Close one open document while holding ``doc.sync_lock`` (never hold ``_state_lock`` on entry)."""
+        with self._state_lock:
+            was_open = doc.is_open
+            order = self._get_open_order_unlocked()
+            if uri in order:
+                order.remove(uri)
+            if not was_open:
+                return False
+            # Keep doc.version strictly monotonic across close/reopen cycles.
+            doc.is_open = False
+            doc.completed_version = 0
+            doc.text = ""
+            doc.diagnostics = []
+        if self.alive:
+            try:
+                self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didClose",
+                        "params": {"textDocument": {"uri": uri}},
+                    }
+                )
+            except Exception:
+                logger.debug("textDocument/didClose failed for %s", uri, exc_info=True)
+        return True
+
+    def _evict_lru_documents(self, *, exclude_uri: str) -> int:
+        """Evict least-recently-used idle documents above ``max_open_docs`` via ``textDocument/didClose``."""
+        limit = self._max_open_limit()
+        evicted = 0
+        while True:
+            with self._state_lock:
+                order = self._get_open_order_unlocked()
+                if len(order) <= limit:
+                    break
+                candidates = [(u, self._docs[u]) for u in order if u != exclude_uri and u in self._docs]
+            closed_any = False
+            for cand_uri, cand_doc in candidates:
+                if not cand_doc.sync_lock.acquire(blocking=False):
+                    continue
+                try:
+                    with self._state_lock:
+                        still_over = len(self._get_open_order_unlocked()) > limit
+                    if not still_over:
+                        return evicted
+                    if self._close_doc_under_sync_lock(cand_uri, cand_doc):
+                        evicted += 1
+                        closed_any = True
+                        break
+                finally:
+                    cand_doc.sync_lock.release()
+            if not closed_any:
+                break
+        return evicted
+
+    def close_document(self, rel_path: str) -> bool:
+        """Close one document in the LSP server to release its file worker memory."""
         uri = self._uri_for(rel_path)
+        with self._state_lock:
+            doc = self._docs.get(uri)
+        if doc is None:
+            return False
+        with doc.sync_lock:
+            return self._close_doc_under_sync_lock(uri, doc)
+
+    def close_all_documents(self) -> int:
+        """Close all open documents in this session (e.g. before ``lake build``) while keeping the server warm."""
+        with self._state_lock:
+            snapshot = [(u, d) for u, d in self._docs.items() if d.is_open]
+        closed = 0
+        for uri, doc in snapshot:
+            with doc.sync_lock:
+                if self._close_doc_under_sync_lock(uri, doc):
+                    closed += 1
+        return closed
+
+    def open_documents(self) -> list[str]:
+        """Return currently open document URIs in least-to-most-recently-used order."""
+        with self._state_lock:
+            return list(self._get_open_order_unlocked())
+
+    def _get_or_create_doc(self, uri: str) -> _DocState:
         with self._state_lock:
             doc = self._docs.get(uri)
             if doc is None:
                 doc = _DocState()
                 self._docs[uri] = doc
+            return doc
+
+    def _sync_document_locked(
+        self,
+        uri: str,
+        doc: _DocState,
+        rel_path: str,
+        text: str,
+        timeout: float = 90.0,
+    ) -> tuple[str, list[dict[str, Any]], int]:
+        """Open or update ``doc`` while ``doc.sync_lock`` is already held."""
+        t0 = time.monotonic()
+        self.last_used = t0
+        cached = False
+        cached_diags: list[dict[str, Any]] = []
+        is_new = False
+        version = 0
+        with self._state_lock:
+            if doc.is_open and doc.text == text and doc.completed_version == doc.version:
+                self._touch_open_order_unlocked(uri)
+                cached = True
+                cached_diags = list(doc.diagnostics)
+                need_evict = len(self._get_open_order_unlocked()) > self._max_open_limit()
+            else:
+                is_new = not doc.is_open
+                version = doc.version + 1
+                doc.version = version
+                doc.is_open = True
+                doc.text = text
+                doc.diagnostics = []
+                self._touch_open_order_unlocked(uri)
+                need_evict = len(self._get_open_order_unlocked()) > self._max_open_limit()
+
+        if need_evict:
+            self._evict_lru_documents(exclude_uri=uri)
+
+        if cached:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            return uri, cached_diags, elapsed_ms
+
+        try:
+            if is_new:
+                self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didOpen",
+                        "params": {
+                            "textDocument": {
+                                "uri": uri,
+                                "languageId": "lean",
+                                "version": version,
+                                "text": text,
+                            }
+                        },
+                    }
+                )
+            else:
+                self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didChange",
+                        "params": {
+                            "textDocument": {"uri": uri, "version": version},
+                            "contentChanges": [{"text": text}],
+                        },
+                    }
+                )
+        except Exception:
+            if is_new:
+                with self._state_lock:
+                    doc.is_open = False
+                    doc.text = ""
+                    order = self._get_open_order_unlocked()
+                    if uri in order:
+                        order.remove(uri)
+            raise
+
+        try:
+            self._request(
+                "textDocument/waitForDiagnostics",
+                {"uri": uri, "version": version},
+                timeout=timeout,
+            )
+        except concurrent.futures.TimeoutError as exc:
+            raise TimeoutError(f"Lean LSP elaboration timed out after {timeout:.0f}s for {rel_path}") from exc
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if not self.alive:
+            raise RuntimeError(f"Lean LSP server exited while checking {rel_path}")
+        with self._state_lock:
+            if doc.version == version:
+                doc.completed_version = version
+            diags = list(doc.diagnostics)
+        return uri, diags, elapsed_ms
+
+    def sync_document(self, rel_path: str, text: str, timeout: float = 90.0) -> tuple[str, list[dict[str, Any]], int]:
+        """Open or update a document and block via ``textDocument/waitForDiagnostics`` until version finishes."""
+        uri = self._uri_for(rel_path)
+        doc = self._get_or_create_doc(uri)
 
         # Serialize open/change/wait per document URI so concurrent calls on the same file
         # never send didChange before didOpen or cross-contaminate diagnostics/cache state,
         # while checks on distinct files remain parallel.
         with doc.sync_lock:
-            with self._state_lock:
-                if doc.version > 0 and doc.text == text and doc.completed_version == doc.version:
-                    elapsed_ms = int((time.monotonic() - t0) * 1000)
-                    return uri, list(doc.diagnostics), elapsed_ms
-                is_new = doc.version == 0
-                version = doc.version + 1
-                doc.version = version
-                doc.text = text
-                doc.diagnostics = []
+            return self._sync_document_locked(uri, doc, rel_path, text, timeout=timeout)
 
+    @staticmethod
+    def _has_stale_imports_banner(raw_diags: list[dict[str, Any]]) -> bool:
+        return any(_STALE_IMPORTS_BANNER in str(d.get("message") or "") for d in raw_diags)
+
+    def check_code(
+        self,
+        rel_path: str,
+        text: str,
+        timeout: float = 90.0,
+        *,
+        close: bool = False,
+        auto_restart_stale: bool = True,
+    ) -> dict[str, Any]:
+        uri = self._uri_for(rel_path)
+        doc = self._get_or_create_doc(uri)
+        with doc.sync_lock:
             try:
-                if is_new:
-                    self._send(
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "textDocument/didOpen",
-                            "params": {
-                                "textDocument": {
-                                    "uri": uri,
-                                    "languageId": "lean4",
-                                    "version": version,
-                                    "text": text,
-                                }
-                            },
-                        }
-                    )
-                else:
-                    self._send(
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "textDocument/didChange",
-                            "params": {
-                                "textDocument": {"uri": uri, "version": version},
-                                "contentChanges": [{"text": text}],
-                            },
-                        }
-                    )
-            except Exception:
-                if is_new:
-                    with self._state_lock:
-                        doc.version = 0
-                        doc.text = ""
-                raise
+                uri, raw_diags, elapsed_ms = self._sync_document_locked(uri, doc, rel_path, text, timeout=timeout)
+                if auto_restart_stale and self._has_stale_imports_banner(raw_diags):
+                    self._close_doc_under_sync_lock(uri, doc)
+                    uri, raw_diags, retry_ms = self._sync_document_locked(uri, doc, rel_path, text, timeout=timeout)
+                    elapsed_ms += retry_ms
+            finally:
+                if close:
+                    self._close_doc_under_sync_lock(uri, doc)
 
-            try:
-                self._request(
-                    "textDocument/waitForDiagnostics",
-                    {"uri": uri, "version": version},
-                    timeout=timeout,
-                )
-            except concurrent.futures.TimeoutError as exc:
-                raise TimeoutError(f"Lean LSP elaboration timed out after {timeout:.0f}s for {rel_path}") from exc
-
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
-            if not self.alive:
-                raise RuntimeError(f"Lean LSP server exited while checking {rel_path}")
-            with self._state_lock:
-                if doc.version == version:
-                    doc.completed_version = version
-                diags = list(doc.diagnostics)
-            return uri, diags, elapsed_ms
-
-    def check_code(self, rel_path: str, text: str, timeout: float = 90.0) -> dict[str, Any]:
-        uri, raw_diags, elapsed_ms = self.sync_document(rel_path, text, timeout=timeout)
         formatted: list[dict[str, Any]] = []
         error_count = 0
         warning_count = 0
         sorry_count = 0
         for d in raw_diags:
+            if d.get("isSilent"):
+                continue
             sev = int(d.get("severity") or 1)
             msg = str(d.get("message") or "").strip()
             rng = d.get("range") or {}
@@ -333,44 +514,55 @@ class LeanLspSession:
         timeout: float = 30.0,
     ) -> dict[str, Any]:
         """Query tactic goal, term goal, and optional hover at 1-indexed (line, character)."""
+        clean_path = _clean_rel_path(rel_path)
+        uri = self._uri_for(clean_path)
+        doc = self._get_or_create_doc(uri)
         self.last_used = time.monotonic()
-        if text is not None:
-            uri, _, _ = self.sync_document(rel_path, text, timeout=max(timeout, 60.0))
-        else:
-            uri = self._uri_for(rel_path)
-            with self._state_lock:
-                doc = self._docs.get(uri)
-                need_open = doc is None or doc.version == 0
-            if need_open:
-                disk_text = self.runner.read_text(f"{self.workspace_path}/{_clean_rel_path(rel_path)}")
-                uri, _, _ = self.sync_document(rel_path, disk_text, timeout=max(timeout, 60.0))
 
-        pos = {"line": max(0, int(line) - 1), "character": max(0, int(character) - 1)}
-        params = {"textDocument": {"uri": uri}, "position": pos}
-        goal_resp = self._request("$/lean/plainGoal", params, timeout=timeout)
-        term_resp = self._request("$/lean/plainTermGoal", params, timeout=timeout)
-
-        goal_result = goal_resp.get("result") or {}
-        term_result = term_resp.get("result") or {}
-        out: dict[str, Any] = {
-            "rel_path": _clean_rel_path(rel_path),
-            "line": int(line),
-            "col": int(character),
-            "goals": goal_result.get("goals") or [],
-            "rendered": goal_result.get("rendered") or "",
-            "term_goal": term_result.get("goal") or "",
-        }
-        if include_hover:
-            hover_resp = self._request("textDocument/hover", params, timeout=timeout)
-            hover_res = hover_resp.get("result") or {}
-            contents = hover_res.get("contents")
-            if isinstance(contents, dict):
-                out["hover"] = str(contents.get("value") or "")
-            elif isinstance(contents, str):
-                out["hover"] = contents
+        with doc.sync_lock:
+            if text is not None:
+                uri, _, _ = self._sync_document_locked(uri, doc, clean_path, text, timeout=max(timeout, 60.0))
             else:
-                out["hover"] = ""
-        return out
+                with self._state_lock:
+                    need_open = not doc.is_open
+                    need_evict = False
+                    if not need_open:
+                        self._touch_open_order_unlocked(uri)
+                        need_evict = len(self._get_open_order_unlocked()) > self._max_open_limit()
+                if need_open:
+                    disk_text = self.runner.read_text(f"{self.workspace_path}/{clean_path}")
+                    uri, _, _ = self._sync_document_locked(
+                        uri, doc, clean_path, disk_text, timeout=max(timeout, 60.0)
+                    )
+                elif need_evict:
+                    self._evict_lru_documents(exclude_uri=uri)
+
+            pos = {"line": max(0, int(line) - 1), "character": max(0, int(character) - 1)}
+            params = {"textDocument": {"uri": uri}, "position": pos}
+            goal_resp = self._request("$/lean/plainGoal", params, timeout=timeout)
+            term_resp = self._request("$/lean/plainTermGoal", params, timeout=timeout)
+
+            goal_result = goal_resp.get("result") or {}
+            term_result = term_resp.get("result") or {}
+            out: dict[str, Any] = {
+                "rel_path": clean_path,
+                "line": int(line),
+                "col": int(character),
+                "goals": goal_result.get("goals") or [],
+                "rendered": goal_result.get("rendered") or "",
+                "term_goal": term_result.get("goal") or "",
+            }
+            if include_hover:
+                hover_resp = self._request("textDocument/hover", params, timeout=timeout)
+                hover_res = hover_resp.get("result") or {}
+                contents = hover_res.get("contents")
+                if isinstance(contents, dict):
+                    out["hover"] = str(contents.get("value") or "")
+                elif isinstance(contents, str):
+                    out["hover"] = contents
+                else:
+                    out["hover"] = ""
+            return out
 
     def close(self) -> None:
         self._closed = True
@@ -411,6 +603,15 @@ class LeanLspPool:
             session = LeanLspSession(key, runner or LeanRunner(load_runner_config()))
             self._sessions[key] = session
             return session
+
+    def close_workspace_documents(self, workspace_path: str) -> int:
+        """Close all open documents on the active LSP session for ``workspace_path`` without killing the server."""
+        key = workspace_path.rstrip("/")
+        with self._lock:
+            sess = self._sessions.get(key)
+        if sess is not None and sess.alive:
+            return sess.close_all_documents()
+        return 0
 
     def reset_workspace(self, workspace_path: str) -> None:
         key = workspace_path.rstrip("/")

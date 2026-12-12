@@ -375,15 +375,16 @@ def _handle_lean_check(args: dict[str, Any], **kwargs: Any) -> str:
             runner.write_text(f"{ws}/{rel_path}", str(code).rstrip() + "\n")
 
         timeout = float(args.get("timeout_seconds") or runner.config.default_timeout_seconds)
+        close_after = bool(args.get("close", False))
         pool = get_lsp_pool()
         was_warm = ws in pool.active_workspaces()
         sess = pool.get(ws, runner=runner)
-        result = sess.check_code(rel_path, str(code), timeout=timeout)
+        result = sess.check_code(rel_path, str(code), timeout=timeout, close=close_after)
         # Self-heal Lean's cached failed `lake setup-file` import header by retrying once on a fresh LSP.
         if was_warm and not result.get("compiles") and _has_stale_import_diag(result):
             pool.reset_workspace(ws)
             sess = pool.get(ws, runner=runner)
-            result = sess.check_code(rel_path, str(code), timeout=timeout)
+            result = sess.check_code(rel_path, str(code), timeout=timeout, close=close_after)
         result["scratch"] = is_scratch
         diags = result.get("diagnostics") or []
         total_diags = len(diags)
@@ -776,6 +777,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                     "rel_path": {"type": "string", "description": "Path under src/ (default src/Main.lean, or src/Scratch.lean in scratch mode)."},
                     "code": {"type": "string", "description": "Lean source to check (required in scratch mode; reads file from disk if omitted for a project)."},
                     "save": {"type": "boolean", "description": "Write code to rel_path on disk before checking (project mode only, default false)."},
+                    "close": {"type": "boolean", "description": "Close the document in the LSP immediately after checking to free its Lean file worker memory (default false)."},
                     "timeout_seconds": {"type": "number", "description": "Optional timeout override."},
                 },
             },

@@ -57,6 +57,7 @@ class RunnerConfig:
     lean_toolchain: str = _DEFAULT_LEAN_TOOLCHAIN
     default_timeout_seconds: int = 90
     comparator_timeout_seconds: int = 7200
+    max_open_docs: int = 4
 
     @property
     def effective_mode(self) -> str:
@@ -88,6 +89,14 @@ def load_runner_config() -> RunnerConfig:
     else:
         wsl_distro = "Ubuntu"
 
+    raw_max_open = os.environ.get("PROOF_FINDER_MAX_OPEN_DOCS")
+    if raw_max_open is None:
+        raw_max_open = settings.get("max_open_docs")
+    try:
+        max_open_docs = max(1, int(raw_max_open)) if raw_max_open is not None and str(raw_max_open).strip() else 4
+    except (TypeError, ValueError):
+        max_open_docs = 4
+
     return RunnerConfig(
         mode=str(os.environ.get("PROOF_FINDER_RUNNER_MODE") or settings.get("runner_mode") or "auto"),
         wsl_distro=wsl_distro,
@@ -108,6 +117,7 @@ def load_runner_config() -> RunnerConfig:
         ).strip(),
         default_timeout_seconds=int(settings.get("default_timeout_seconds") or 90),
         comparator_timeout_seconds=int(settings.get("comparator_timeout_seconds") or 7200),
+        max_open_docs=max_open_docs,
     )
 
 
