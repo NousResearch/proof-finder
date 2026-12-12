@@ -50,30 +50,45 @@ def _utf16_col_to_codepoint(line_text: str, utf16_col_0based: int) -> int:
     return len(line_text) + 1
 
 
+def _normalize_replacement(replacement: str) -> str:
+    """Normalize line endings and strip trailing newlines from a line-range replacement."""
+    return str(replacement).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+
+
 def _replace_lines(text: str, start_line: int, end_line: int, replacement: str) -> str:
     """Replace 1-based inclusive lines ``[start_line, end_line]`` in ``text`` with ``replacement``."""
     lines = text.split("\n")
-    s = max(1, int(start_line))
-    e = max(s, int(end_line))
+    s = int(start_line)
+    e = int(end_line)
+    if s < 1 or e < s:
+        raise ValueError(f"Invalid line range [{s}, {e}]: require 1 <= start_line <= end_line.")
     if s > len(lines) + 1:
         raise ValueError(f"start_line {s} exceeds document length ({len(lines)} lines).")
+    norm = _normalize_replacement(replacement)
     head = lines[: s - 1]
     tail = lines[e:]
-    return "\n".join(head + [replacement] + tail)
+    return "\n".join(head + norm.split("\n") + tail)
 
 
 def _format_diagnostics(
     raw_diags: list[dict[str, Any]],
     *,
     doc_text: str = "",
-    min_line: int = 1,
+    focus_range: Optional[tuple[int, int]] = None,
 ) -> tuple[list[dict[str, Any]], int, int, int]:
-    """Normalize raw LSP diagnostics into 1-based line/col entries plus whole-document counts."""
+    """Normalize raw LSP diagnostics into 1-based line/col entries plus whole-document counts.
+
+    When ``focus_range=(start_line, end_line)`` is given, include every diagnostic whose range
+    overlaps ``[start_line, end_line]`` OR any error / ``sorry`` diagnostic anywhere in the file
+    (such as theorem-level ``declaration uses 'sorry'`` warnings or ``by``-anchored errors), so
+    ``ok=False`` / ``error_count>0`` / ``sorry_count>0`` never hides the responsible diagnostics.
+    """
     lines = doc_text.split("\n") if doc_text else []
     formatted: list[dict[str, Any]] = []
     error_count = 0
     warning_count = 0
     sorry_count = 0
+    fs, fe = (int(focus_range[0]), int(focus_range[1])) if focus_range is not None else (1, 0)
     for d in raw_diags:
         if d.get("isSilent"):
             continue
@@ -88,45 +103,75 @@ def _format_diagnostics(
         e_char = int(end.get("character", 0))
         s_col = _utf16_col_to_codepoint(lines[s_line0], s_char) if 0 <= s_line0 < len(lines) else s_char + 1
         e_col = _utf16_col_to_codepoint(lines[e_line0], e_char) if 0 <= e_line0 < len(lines) else e_char + 1
-        if sev == 1:
+        s_line = s_line0 + 1
+        e_line = max(s_line, e_line0 + 1)
+        is_error = sev == 1
+        is_sorry = bool(_SORRY_DIAG_RE.search(msg))
+        if is_error:
             error_count += 1
         elif sev == 2:
             warning_count += 1
-        if _SORRY_DIAG_RE.search(msg):
+        if is_sorry:
             sorry_count += 1
-        if s_line0 + 1 >= min_line:
+        include = True
+        if focus_range is not None:
+            overlaps = e_line >= fs and s_line <= fe
+            include = overlaps or is_error or is_sorry
+        if include:
             formatted.append(
                 {
                     "severity": sev,
                     "severity_name": _SEVERITY_NAMES.get(sev, "info"),
-                    "line": s_line0 + 1,
+                    "line": s_line,
                     "col": s_col,
-                    "end_line": e_line0 + 1,
+                    "end_line": e_line,
                     "end_col": e_col,
                     "message": msg,
                 }
             )
+    if focus_range is not None:
+        formatted.sort(
+            key=lambda item: (
+                0 if (item["severity"] == 1 or _SORRY_DIAG_RE.search(item["message"])) else 1,
+                0 if (item["end_line"] >= fs and item["line"] <= fe) else 1,
+                item["line"],
+                item["col"],
+            )
+        )
     return formatted, error_count, warning_count, sorry_count
 
 
-def _extract_code_action_edits(edit_obj: Any, doc_text: str) -> list[dict[str, Any]]:
-    """Flatten LSP WorkspaceEdit (`documentChanges` or `changes`) into 1-based line/col edits."""
+def _extract_code_action_edits(
+    edit_obj: Any,
+    doc_text: str,
+    *,
+    target_uri: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Flatten LSP WorkspaceEdit (`documentChanges` or `changes`) into deduplicated 1-based edits."""
     if not isinstance(edit_obj, dict):
         return []
     raw_edits: list[dict[str, Any]] = []
     doc_changes = edit_obj.get("documentChanges")
     if isinstance(doc_changes, list):
         for dc in doc_changes:
-            if isinstance(dc, dict) and isinstance(dc.get("edits"), list):
-                raw_edits.extend(e for e in dc["edits"] if isinstance(e, dict))
+            if not isinstance(dc, dict) or not isinstance(dc.get("edits"), list):
+                continue
+            td = dc.get("textDocument")
+            dc_uri = td.get("uri") if isinstance(td, dict) else None
+            if target_uri is not None and dc_uri is not None and str(dc_uri) != target_uri:
+                continue
+            raw_edits.extend(e for e in dc["edits"] if isinstance(e, dict))
     changes = edit_obj.get("changes")
     if isinstance(changes, dict):
-        for edits in changes.values():
+        for edit_uri, edits in changes.items():
+            if target_uri is not None and str(edit_uri) != target_uri:
+                continue
             if isinstance(edits, list):
                 raw_edits.extend(e for e in edits if isinstance(e, dict))
 
     lines = doc_text.split("\n") if doc_text else []
     out: list[dict[str, Any]] = []
+    seen: set[tuple[int, int, int, int, str]] = set()
     for e in raw_edits:
         rng = e.get("range") or {}
         s = rng.get("start") or {}
@@ -135,15 +180,17 @@ def _extract_code_action_edits(edit_obj: Any, doc_text: str) -> list[dict[str, A
         tl0 = int(t.get("line", 0))
         sc0 = int(s.get("character", 0))
         tc0 = int(t.get("character", 0))
-        out.append(
-            {
-                "start_line": sl0 + 1,
-                "start_col": _utf16_col_to_codepoint(lines[sl0], sc0) if 0 <= sl0 < len(lines) else sc0 + 1,
-                "end_line": tl0 + 1,
-                "end_col": _utf16_col_to_codepoint(lines[tl0], tc0) if 0 <= tl0 < len(lines) else tc0 + 1,
-                "new_text": str(e.get("newText") or ""),
-            }
-        )
+        item = {
+            "start_line": sl0 + 1,
+            "start_col": _utf16_col_to_codepoint(lines[sl0], sc0) if 0 <= sl0 < len(lines) else sc0 + 1,
+            "end_line": tl0 + 1,
+            "end_col": _utf16_col_to_codepoint(lines[tl0], tc0) if 0 <= tl0 < len(lines) else tc0 + 1,
+            "new_text": str(e.get("newText") or ""),
+        }
+        key = (item["start_line"], item["start_col"], item["end_line"], item["end_col"], item["new_text"])
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
     return out
 
 
@@ -492,7 +539,7 @@ class LeanLspSession:
                 {
                     "title": str(resolved.get("title") or "(untitled)"),
                     "kind": str(resolved.get("kind") or ""),
-                    "edits": _extract_code_action_edits(resolved.get("edit"), doc_text),
+                    "edits": _extract_code_action_edits(resolved.get("edit"), doc_text, target_uri=uri),
                 }
             )
         return actions
@@ -510,6 +557,18 @@ class LeanLspSession:
         timeout: float = 30.0,
     ) -> dict[str, Any]:
         """Query tactic goal, term goal, optional hover/code actions, or a multi-line goal trace."""
+        s = int(line)
+        c = int(character)
+        if s < 1:
+            raise ValueError("line must be >= 1")
+        if c < 1:
+            raise ValueError("col must be >= 1")
+        e_req: Optional[int] = None
+        if end_line is not None:
+            e_req = int(end_line)
+            if e_req < s:
+                raise ValueError("end_line must be >= line")
+
         self.last_used = time.monotonic()
         uri = self._uri_for(rel_path)
         doc = self._get_or_create_doc(uri)
@@ -518,10 +577,9 @@ class LeanLspSession:
                 uri, doc, rel_path, text=text, timeout=max(timeout, 60.0)
             )
 
-            if end_line is not None and int(end_line) >= int(line):
+            if e_req is not None:
                 lines = doc_text.split("\n")
-                s = max(1, int(line))
-                e = min(int(end_line), max(len(lines), s), s + 59)
+                e = min(e_req, max(len(lines), s), s + 59)
                 steps: list[dict[str, Any]] = []
                 for lno in range(s, e + 1):
                     line_str = lines[lno - 1] if lno <= len(lines) else ""
@@ -547,7 +605,7 @@ class LeanLspSession:
                     "steps": steps,
                 }
 
-            pos = self._lsp_position(doc_text, line, character)
+            pos = self._lsp_position(doc_text, s, c)
             params = {"textDocument": {"uri": uri}, "position": pos}
             goal_resp = self._request("$/lean/plainGoal", params, timeout=timeout)
             term_resp = self._request("$/lean/plainTermGoal", params, timeout=timeout)
@@ -556,8 +614,8 @@ class LeanLspSession:
             term_result = term_resp.get("result") or {}
             out: dict[str, Any] = {
                 "rel_path": _clean_rel_path(rel_path),
-                "line": int(line),
-                "col": int(character),
+                "line": s,
+                "col": c,
                 "goals": goal_result.get("goals") or [],
                 "rendered": goal_result.get("rendered") or "",
                 "term_goal": term_result.get("goal") or "",
@@ -602,6 +660,10 @@ class LeanLspSession:
         e = int(end_line)
         if s < 1 or e < s:
             raise ValueError(f"Invalid line range [{s}, {e}]: require 1 <= start_line <= end_line.")
+        if goal_line is not None and int(goal_line) < 1:
+            raise ValueError("goal_line must be >= 1")
+        if goal_col is not None and int(goal_col) < 1:
+            raise ValueError("goal_col must be >= 1")
 
         t_total = time.monotonic()
         self.last_used = t_total
@@ -614,25 +676,49 @@ class LeanLspSession:
             uri, original, _ = self._ensure_document_text_locked(uri, doc, rel_path, text=text, timeout=timeout)
             try:
                 for idx, raw_alt in enumerate(attempts):
-                    alt = str(raw_alt)
-                    candidate_text = _replace_lines(original, s, e, alt)
-                    uri, raw_diags, elapsed_ms = self._sync_document_locked(
-                        uri, doc, rel_path, candidate_text, timeout=timeout
-                    )
-                    formatted, error_count, warning_count, sorry_count = _format_diagnostics(
-                        raw_diags, doc_text=candidate_text, min_line=s
-                    )
+                    alt = _normalize_replacement(raw_alt)
                     alt_lines = alt.split("\n")
-                    default_gl = s + len(alt_lines) - 1
+                    preview = (alt_lines[0] if alt_lines else "").strip()[:120]
+                    e_new = s + len(alt_lines) - 1
+                    default_gl = e_new
                     default_gc = len(alt_lines[-1]) + 1
                     gl = int(goal_line) if goal_line is not None else default_gl
                     gc = int(goal_col) if goal_col is not None else default_gc
-                    pos = self._lsp_position(candidate_text, gl, gc)
-                    goal_resp = self._request(
-                        "$/lean/plainGoal",
-                        {"textDocument": {"uri": uri}, "position": pos},
-                        timeout=min(timeout, 30.0),
-                    )
+                    candidate_text = _replace_lines(original, s, e, alt)
+                    t_cand = time.monotonic()
+                    try:
+                        uri, raw_diags, elapsed_ms = self._sync_document_locked(
+                            uri, doc, rel_path, candidate_text, timeout=timeout
+                        )
+                        formatted, error_count, warning_count, sorry_count = _format_diagnostics(
+                            raw_diags, doc_text=candidate_text, focus_range=(s, e_new)
+                        )
+                        pos = self._lsp_position(candidate_text, gl, gc)
+                        goal_resp = self._request(
+                            "$/lean/plainGoal",
+                            {"textDocument": {"uri": uri}, "position": pos},
+                            timeout=min(timeout, 30.0),
+                        )
+                    except (TimeoutError, concurrent.futures.TimeoutError) as exc:
+                        results.append(
+                            {
+                                "index": idx,
+                                "preview": preview,
+                                "ok": False,
+                                "compiles": False,
+                                "timed_out": True,
+                                "error": str(exc) or f"Attempt {idx} timed out",
+                                "error_count": 0,
+                                "warning_count": 0,
+                                "sorry_count": 0,
+                                "diagnostics": [],
+                                "goal_line": gl,
+                                "goals": [],
+                                "rendered": "",
+                                "elapsed_ms": int((time.monotonic() - t_cand) * 1000),
+                            }
+                        )
+                        continue
                     goal_result = goal_resp.get("result") or {}
                     ok = error_count == 0 and sorry_count == 0
                     if ok and best_index is None:
@@ -640,9 +726,10 @@ class LeanLspSession:
                     results.append(
                         {
                             "index": idx,
-                            "preview": (alt_lines[0] if alt_lines else "").strip()[:120],
+                            "preview": preview,
                             "ok": ok,
                             "compiles": error_count == 0,
+                            "timed_out": False,
                             "error_count": error_count,
                             "warning_count": warning_count,
                             "sorry_count": sorry_count,
