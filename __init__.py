@@ -30,7 +30,8 @@ def _slash_proofs(args: str = "", **kwargs: Any) -> str:
             return f"No proof project named '{arg}'."
         c = detail["lemma_counts"]
         v = detail.get("latest_verification")
-        v_line = f"{v['status']} ({v['mode']}, kernels={', '.join(v['kernels']) or 'none'})" if v else "not run"
+        v_custom = ", custom comparator (unsandboxed)" if v and v.get("custom_comparator") else ""
+        v_line = f"{v['status']} ({v['mode']}{v_custom}, kernels={', '.join(v['kernels']) or 'none'})" if v else "not run"
         lines = [
             f"{detail['title']} ({detail['id']}) — {detail['status']}",
             f"Lemmas: {c['closed']}/{c['total']} closed ({c['open']} open, {c['working']} working, {c['disproved']} disproved)",
@@ -48,7 +49,7 @@ def _slash_proofs(args: str = "", **kwargs: Any) -> str:
     for p in projects:
         c = p["lemma_counts"]
         v = p.get("latest_verification")
-        v_str = v["status"] if v else "unverified"
+        v_str = (f"{v['status']} (custom)" if v.get("custom_comparator") else v["status"]) if v else "unverified"
         lines.append(f"  - {p['id']}: {p['title']} [{p['status']}] {c['closed']}/{c['total']} lemmas · comparator={v_str}")
     return "\n".join(lines)
 

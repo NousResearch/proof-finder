@@ -82,6 +82,11 @@ Configure under `plugins.entries.proof-finder.settings` (environment variables o
 | `lean_toolchain` | `PROOF_FINDER_LEAN_TOOLCHAIN` | `"leanprover/lean4:v4.35.0"` | Lean 4 toolchain used when bootstrapping `_base` |
 | `default_timeout_seconds` | — | `90` | Timeout for warm Lean LSP checks and goal queries |
 | `comparator_timeout_seconds` | — | `7200` | Timeout for async `lake comparator` runs (`--paranoid` allows at least `14400`) |
+| `lean_num_threads` | `PROOF_FINDER_LEAN_NUM_THREADS` | `0` | Optional `LEAN_NUM_THREADS` cap exported to Lean and Lake (`0` keeps Lake's default; useful on 16 GB hosts) |
+| `lake_build_args` | `PROOF_FINDER_LAKE_BUILD_ARGS` | `""` | Optional extra flags passed to `lake build` (e.g. `"--wfail"`) |
+| `extra_requires` | `PROOF_FINDER_EXTRA_REQUIRES` | `[]` | Optional YAML list (or JSON array string via env var) of operator-approved Lake `[[require]]` deps (`{name, path}` with an absolute path and no `..` segments, or `{name, git, rev?}` with an `https://` URL). Also acts as the allowlist for `proof_create_project.extra_requires` when `allow_tool_extra_requires` is `false` |
+| `allow_tool_extra_requires` | `PROOF_FINDER_ALLOW_TOOL_EXTRA_REQUIRES` | `false` | When `false` (safe default), LLM-callable `proof_create_project` rejects any `extra_requires` entry not matching operator-configured `extra_requires`. Set `true` only if you explicitly trust agents to pull arbitrary `https://` git or local-path Lake dependencies |
+| `comparator_command` | `PROOF_FINDER_COMPARATOR_COMMAND` | `""` | Optional operator-configured comparator wrapper (`$1=mode`, `$2=log_path`, `$3=workspace_path`; stdout/stderr are automatically appended to `$log`, must exit `0` and emit a standalone `Your solution is okay!` line, and every run is durably persisted in SQLite with `custom_comparator: true`); leave empty for standard sandboxed `lake comparator` |
 | `paper_author_name` | `PROOF_FINDER_PAPER_AUTHOR` | `"Hermes Agent"` | Author name in Phase C LaTeX preambles and PDF metadata |
 | `paper_author_affiliation` | `PROOF_FINDER_PAPER_AFFILIATION` | `""` | Optional affiliation line in Phase C LaTeX preambles and PDF metadata |
 | `paper_referee_model` | `PROOF_FINDER_PAPER_REFEREE_MODEL` | `""` | Optional fallback cross-model referee ID for Phase C when none is set on the campaign |
@@ -101,6 +106,11 @@ plugins:
         paper_author_name: "Your Name"
         paper_author_affiliation: "Your Lab"
 ```
+
+### Security notes for `extra_requires` and `comparator_command`
+
+- **Trust boundary for `extra_requires`:** Lake packages can execute arbitrary build code (such as `lakefile.lean` / precompiled scripts) during `lake update` and `lake build`. All entries are strictly validated: package names must match `^[A-Za-z_][A-Za-z0-9_-]*$`, `path` must be an absolute path without `..` traversal or control characters, `git` must be an `https://` URL (blocking `file://`, `ext::`, `ssh://`, and `-` option injection), and `rev` cannot start with `-` or contain whitespace. By default (`allow_tool_extra_requires: false`), LLM calls to `proof_create_project` may ONLY select entries that exactly match an operator-configured entry in `settings.extra_requires` / `PROOF_FINDER_EXTRA_REQUIRES`. Set `allow_tool_extra_requires: true` (`PROOF_FINDER_ALLOW_TOOL_EXTRA_REQUIRES=1`) only in environments where untrusted tool arguments are acceptable.
+- **Audit trail & log capture for `comparator_command`:** When `comparator_command` is set, the runner truncates `$log` once, appends a `[custom_comparator]` header, and executes `bash -c "$custom_cmd" _ "$mode" "$log" "$ws" >> "$log" 2>&1` (append mode). Standard output and stderr are captured to `$log` automatically; scripts that also write to `$2` should append (`>> "$2"`) rather than truncate. Every verification run launched via `comparator_command` is durably persisted in SQLite with `custom_comparator: true` and explicitly labeled as an unsandboxed custom comparator across `proof_verify`, `proof_status`, `/proofs`, Hermes Desktop, and Phase C paper briefs so it is never confused with sandboxed 6-kernel `lake comparator` verification.
 
 ## 5. Ledger and board storage
 

@@ -8,12 +8,13 @@ import logging
 import re
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from .events import emit_event
 from .lean_lsp import get_lsp_pool
-from .runner import LeanRunner, load_runner_config
+from .runner import LeanRunner, RunnerConfig, load_runner_config
 from . import store
 
 logger = logging.getLogger(__name__)
@@ -68,8 +69,10 @@ def _run_locked_lake_build(
         '  lake build "$@"\n'
         'fi\n'
     )
+    build_args = list(getattr(getattr(r, "config", None), "lake_build_args", ()) or ())
+    full_args = build_args + list(modules)
     with _workspace_build_lock(ws):
-        return r.run_bash(script, args=modules, cwd=ws, timeout=timeout)
+        return r.run_bash(script, args=full_args, cwd=ws, timeout=timeout)
 
 
 def _extract_qualified_theorems(challenge_code: str) -> dict[str, str]:
@@ -157,8 +160,168 @@ def _lake_package_name(project_slug: str) -> str:
     return safe_name
 
 
-def _build_lakefile(project_slug: str, mathlib_rev: str) -> str:
+_SAFE_PKG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_ALLOWED_EXTRA_REQUIRE_KEYS = frozenset({"name", "path", "git", "rev"})
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _has_whitespace_or_control(value: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def validate_extra_require(raw: Any) -> dict[str, str]:
+    """Strictly validate and normalize a single Lake ``[[require]]`` entry."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"extra_requires entries must be dicts (got {type(raw).__name__}).")
+    unknown_keys = sorted(str(k) for k in raw.keys() if str(k) not in _ALLOWED_EXTRA_REQUIRE_KEYS)
+    if unknown_keys:
+        raise ValueError(f"extra_requires entry contains unsupported keys: {', '.join(unknown_keys)}")
+
+    raw_name = raw.get("name")
+    if raw_name is None or not isinstance(raw_name, str):
+        raise ValueError(f"Invalid Lean package name in extra_requires: {raw_name!r}")
+    if _has_control_chars(raw_name):
+        raise ValueError(f"Invalid Lean package name in extra_requires: {raw_name!r}")
+    name = raw_name.strip()
+    if not name or not _SAFE_PKG_NAME_RE.fullmatch(name):
+        raise ValueError(f"Invalid Lean package name in extra_requires: {name!r}")
+
+    def _clean_opt_str(field: str) -> str:
+        val = raw.get(field)
+        if val is None:
+            return ""
+        if not isinstance(val, str):
+            raise ValueError(f"extra_requires entry {name!r} field {field!r} must be a string.")
+        if "\x00" in val:
+            raise ValueError(f"extra_requires entry {name!r} field {field!r} contains NUL byte.")
+        if "\n" in val or "\r" in val:
+            raise ValueError(f"extra_requires entry {name!r} contains illegal newline characters.")
+        if _has_control_chars(val):
+            raise ValueError(f"extra_requires entry {name!r} field {field!r} contains illegal control characters.")
+        return val.strip()
+
+    path_val = _clean_opt_str("path")
+    git_val = _clean_opt_str("git")
+    rev_val = _clean_opt_str("rev")
+
+    if not path_val and not git_val:
+        raise ValueError(f"extra_requires entry {name!r} must specify 'path' or 'git'.")
+    if path_val and git_val:
+        raise ValueError(f"extra_requires entry {name!r} cannot specify both 'path' and 'git'.")
+
+    if path_val:
+        if rev_val:
+            raise ValueError(f"extra_requires entry {name!r} cannot specify 'rev' together with 'path'.")
+        if not path_val.startswith("/"):
+            raise ValueError(f"extra_requires entry {name!r} 'path' must be an absolute path (got {path_val!r}).")
+        posix_parts = PurePosixPath(path_val).parts
+        native_parts = Path(path_val).parts
+        raw_segments = re.split(r"[/\\]", path_val)
+        if ".." in posix_parts or ".." in native_parts or ".." in raw_segments:
+            raise ValueError(f"extra_requires entry {name!r} 'path' cannot contain '..' traversal segments.")
+        return {"name": name, "path": path_val}
+
+    if git_val.startswith("-"):
+        raise ValueError(f"extra_requires entry {name!r} 'git' cannot start with '-'.")
+    parsed_url = urlsplit(git_val)
+    if parsed_url.scheme != "https" or not parsed_url.netloc or not git_val.startswith("https://"):
+        raise ValueError(
+            f"extra_requires entry {name!r} 'git' must be an https:// URL (got {git_val!r})."
+        )
+    if _has_whitespace_or_control(git_val):
+        raise ValueError(f"extra_requires entry {name!r} 'git' cannot contain whitespace or control characters.")
+    if rev_val:
+        if rev_val.startswith("-"):
+            raise ValueError(f"extra_requires entry {name!r} 'rev' cannot start with '-'.")
+        if _has_whitespace_or_control(rev_val):
+            raise ValueError(f"extra_requires entry {name!r} 'rev' cannot contain whitespace or control characters.")
+        return {"name": name, "git": git_val, "rev": rev_val}
+    return {"name": name, "git": git_val}
+
+
+def validate_extra_requires(extra_requires: Any) -> list[dict[str, str]]:
+    """Validate an optional sequence of ``[[require]]`` entries, rejecting any malformed item."""
+    if extra_requires is None:
+        return []
+    if not isinstance(extra_requires, (list, tuple)):
+        raise ValueError(f"extra_requires must be a list of dicts (got {type(extra_requires).__name__}).")
+    return [validate_extra_require(entry) for entry in extra_requires]
+
+
+def _extra_require_key(entry: dict[str, str]) -> tuple[str, str, str, str]:
+    return (
+        entry.get("name", ""),
+        entry.get("path", ""),
+        entry.get("git", ""),
+        entry.get("rev", ""),
+    )
+
+
+def validate_tool_extra_requires(tool_extra_requires: Any, config: RunnerConfig) -> list[dict[str, str]]:
+    """Enforce the operator trust boundary on LLM-supplied ``proof_create_project.extra_requires``."""
+    validated = validate_extra_requires(tool_extra_requires)
+    if not validated:
+        return []
+    if bool(getattr(config, "allow_tool_extra_requires", False)):
+        return validated
+    operator_entries = validate_extra_requires(getattr(config, "extra_requires", ()) or ())
+    allowed_keys = {_extra_require_key(entry) for entry in operator_entries}
+    disallowed = [entry["name"] for entry in validated if _extra_require_key(entry) not in allowed_keys]
+    if disallowed:
+        raise ValueError(
+            f"Tool-supplied extra_requires ({', '.join(disallowed)}) are not allowed by operator policy. "
+            "Arbitrary Lake dependencies execute build code during `lake update`/`lake build`: configure approved "
+            "entries in settings.extra_requires / PROOF_FINDER_EXTRA_REQUIRES, or explicitly enable "
+            "allow_tool_extra_requires: true (PROOF_FINDER_ALLOW_TOOL_EXTRA_REQUIRES=1)."
+        )
+    return validated
+
+
+def _format_extra_requires(extra_requires: Optional[list[dict[str, str]]]) -> str:
+    """Validate and format optional extra ``[[require]]`` TOML stanzas for ``lakefile.toml``."""
+    validated = validate_extra_requires(extra_requires)
+    if not validated:
+        return ""
+    blocks: list[str] = []
+    seen: set[str] = set()
+    for entry in validated:
+        name = entry["name"]
+        if name.lower() == "mathlib" or name in seen:
+            continue
+        seen.add(name)
+        lines = ["[[require]]", f"name = {json.dumps(name)}"]
+        if "path" in entry:
+            lines.append(f"path = {json.dumps(entry['path'])}")
+        else:
+            lines.append(f"git = {json.dumps(entry['git'])}")
+            if entry.get("rev"):
+                lines.append(f"rev = {json.dumps(entry['rev'])}")
+        blocks.append("\n".join(lines))
+    return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
+
+
+def _merge_extra_requires(
+    base: Optional[tuple[dict[str, str], ...] | list[dict[str, str]]],
+    override: Optional[list[dict[str, str]]],
+) -> list[dict[str, str]]:
+    by_name: dict[str, dict[str, str]] = {}
+    for source in (base, override):
+        for entry in validate_extra_requires(source):
+            by_name[entry["name"]] = dict(entry)
+    return list(by_name.values())
+
+
+def _build_lakefile(
+    project_slug: str,
+    mathlib_rev: str,
+    *,
+    extra_requires: Optional[list[dict[str, str]]] = None,
+) -> str:
     safe_name = _lake_package_name(project_slug)
+    extra_block = _format_extra_requires(extra_requires)
     return f'''name = "{safe_name}"
 srcDir = "src"
 defaultTargets = ["Lemmas", "Main"]
@@ -170,7 +333,7 @@ relaxedAutoImplicit = false
 [[require]]
 name = "mathlib"
 git = "https://github.com/leanprover-community/mathlib4"
-rev = "{mathlib_rev}"
+rev = "{mathlib_rev}"{extra_block}
 
 [[lean_lib]]
 name = "Lemmas"
@@ -195,6 +358,8 @@ def init_project(
     description: str = "",
     initial_solution: Optional[str] = None,
     verify_challenge: bool = True,
+    extra_requires: Optional[list[dict[str, str]]] = None,
+    extra_requires_from_tool: bool = False,
     runner: Optional[LeanRunner] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -208,6 +373,13 @@ def init_project(
     resolved_names = [item["name"] for item in root_lemmas]
 
     r = runner or LeanRunner(load_runner_config())
+    checked_override = (
+        validate_tool_extra_requires(extra_requires, r.config)
+        if extra_requires_from_tool
+        else validate_extra_requires(extra_requires)
+    )
+    merged_requires = _merge_extra_requires(getattr(r.config, "extra_requires", ()), checked_override)
+
     ws_root = r.expand_path(r.config.workspaces_root).rstrip("/")
     workspace = f"{ws_root}/{pid}"
     template = r.detect_mathlib_template()
@@ -262,7 +434,7 @@ done
     if not mathlib_rev:
         raise RuntimeError("Could not determine mathlib revision from template lake-manifest.json.")
 
-    lakefile_toml = _build_lakefile(pid, mathlib_rev)
+    lakefile_toml = _build_lakefile(pid, mathlib_rev, extra_requires=merged_requires)
     solution_code = initial_solution if initial_solution is not None else challenge_code
     comparator_cfg = json.dumps(
         {
@@ -281,6 +453,29 @@ done
     r.write_text(f"{workspace}/src/Lemmas/Init.lean", "-- Shared helper lemmas live under src/Lemmas/.\n")
     r.write_text(f"{workspace}/src/Main.lean", solution_code.rstrip() + "\n")
     r.write_text(f"{workspace}/comparator.json", comparator_cfg)
+
+    extra_names = [
+        entry["name"].strip()
+        for entry in merged_requires
+        if entry.get("name") and entry["name"].strip().lower() != "mathlib"
+    ]
+    if extra_names:
+        with _workspace_build_lock(workspace):
+            rc_upd, out_upd, err_upd = r.run_bash(
+                'lake update "$@"',
+                args=extra_names,
+                cwd=workspace,
+                timeout=max(r.config.default_timeout_seconds, 300),
+            )
+        if rc_upd != 0:
+            try:
+                r.run_bash('rm -rf -- "$1"', args=[workspace], timeout=30)
+            except Exception:
+                pass
+            diag = (out_upd + "\n" + err_upd).strip()[-2500:]
+            raise RuntimeError(
+                f"Failed to register extra_requires ({', '.join(extra_names)}) in lake-manifest.json:\n{diag}"
+            )
 
     if verify_challenge:
         with _workspace_build_lock(workspace):
@@ -1163,10 +1358,15 @@ def start_comparator(
     reconcile_running_verification(project_id, runner=runner, db_path=db_path)
     running = store.get_running_verification(project_id, db_path=db_path)
     if running:
-        return {"verification": running, "already_running": True}
+        return {
+            "verification": running,
+            "already_running": True,
+            "custom_comparator": bool(running.get("custom_comparator")),
+        }
 
     r = runner or LeanRunner(load_runner_config())
     ws = proj["workspace_path"].rstrip("/")
+    custom_cmd = str(getattr(r.config, "comparator_command", "") or "").strip()
 
     # Guard against spawning a duplicate comparator if a prior detached process is still live in this workspace.
     if _is_comparator_alive(r, f"{ws}/logs/comparator-") is True:
@@ -1176,7 +1376,11 @@ def start_comparator(
                 continue
             lp = str(v.get("log_path") or "").strip()
             if lp and _is_comparator_alive(r, lp) is True:
-                return {"verification": v, "already_running": True}
+                return {
+                    "verification": v,
+                    "already_running": True,
+                    "custom_comparator": bool(v.get("custom_comparator")),
+                }
 
     integrity = check_challenge_integrity(proj, runner=r)
     if not integrity["intact"]:
@@ -1195,17 +1399,47 @@ def start_comparator(
         challenge_sha256=integrity["current_sha256"],
         solution_sha256=solution_sha,
         log_path=log_path,
+        custom_comparator=bool(custom_cmd),
         db_path=db_path,
     )
     vid = verif["id"]
-    emit_event("verification.started", {"project_id": project_id, "verification_id": vid, "mode": mode})
+    emit_event(
+        "verification.started",
+        {
+            "project_id": project_id,
+            "verification_id": vid,
+            "mode": mode,
+            "custom_comparator": bool(custom_cmd),
+        },
+    )
 
     done_evt = threading.Event()
 
-    # Launch `lake comparator` as a truly detached OS process (Windows DETACHED_PROCESS / POSIX setsid)
-    # so a short-lived Kanban CLI worker exiting after `wait_seconds` NEVER kills a long plain/paranoid run.
+    # Launch `lake comparator` (or an operator-configured local comparator_command override) as a detached
+    # OS process so a short-lived Kanban CLI worker exiting after `wait_seconds` never kills a long run.
     flag = "--paranoid" if mode == "paranoid" else ""
-    comparator_script = r"""
+    if custom_cmd:
+        comparator_script = r"""
+set -o pipefail
+export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"
+export RUST_MIN_STACK=134217728
+ulimit -s unlimited 2>/dev/null || true
+mkdir -p logs
+log="$1"
+mode="$2"
+ws="$3"
+custom_cmd="$4"
+echo "$$" > "${log}.pid"
+: > "$log"
+printf '[custom_comparator] running operator-configured comparator_command (mode=%s)\n' "$mode" >> "$log"
+rc=0
+bash -c "$custom_cmd" _ "$mode" "$log" "$ws" >> "$log" 2>&1 || rc=$?
+printf '%s\n' "$rc" > "${log}.exit.tmp" && mv -f "${log}.exit.tmp" "${log}.exit"
+exit "$rc"
+"""
+        launch_args = [log_path, mode, ws, custom_cmd]
+    else:
+        comparator_script = r"""
 set -o pipefail
 export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"
 export RUST_MIN_STACK=134217728
@@ -1223,8 +1457,9 @@ fi
 printf '%s\n' "$rc" > "${log}.exit.tmp" && mv -f "${log}.exit.tmp" "${log}.exit"
 exit "$rc"
 """
+        launch_args = [log_path, flag]
     try:
-        r.spawn_detached_bash(comparator_script, args=[log_path, flag], cwd=ws)
+        r.spawn_detached_bash(comparator_script, args=launch_args, cwd=ws)
     except Exception as exc:
         store.finish_verification(
             verification_id=vid,
@@ -1236,7 +1471,11 @@ exit "$rc"
         )
         emit_event("verification.finished", {"project_id": project_id, "verification_id": vid})
         latest = store.get_verification(vid, db_path=db_path) or verif
-        return {"verification": latest, "already_running": False}
+        return {
+            "verification": latest,
+            "already_running": False,
+            "custom_comparator": bool(latest.get("custom_comparator")),
+        }
 
     base_timeout = max(60, int(r.config.comparator_timeout_seconds))
     effective_timeout = max(base_timeout, 14400) if mode == "paranoid" else base_timeout
@@ -1286,4 +1525,8 @@ exit "$rc"
         done_evt.wait(timeout=clamped_wait)
 
     latest = store.get_verification(vid, db_path=db_path) or verif
-    return {"verification": latest, "already_running": False}
+    return {
+        "verification": latest,
+        "already_running": False,
+        "custom_comparator": bool(latest.get("custom_comparator")),
+    }

@@ -167,6 +167,31 @@ def _resolve_cross_models(
     }
 
 
+def _select_best_verification(verifs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    accepted = [v for v in verifs if v.get("status") == "accepted"]
+    if not accepted:
+        return verifs[0] if verifs else None
+    sandboxed = [v for v in accepted if not v.get("custom_comparator")]
+    pool = sandboxed or accepted
+    return next((v for v in pool if v.get("mode") == "paranoid"), pool[0])
+
+
+def _format_verification_summary(v: Optional[dict[str, Any]]) -> str:
+    if not v:
+        return "no recorded verification"
+    custom = bool(v.get("custom_comparator"))
+    summary = (
+        f"mode=`{v.get('mode', '')}`, status=`{v.get('status', '')}`, "
+        f"kernels=`{v.get('kernels', [])}`, custom_comparator=`{custom}`"
+    )
+    if custom:
+        summary += (
+            " (WARNING: ran via unsandboxed operator comparator_command, NOT standard sandboxed "
+            "6-kernel `lake comparator` — do NOT claim sandboxed `lake comparator` verification)"
+        )
+    return summary
+
+
 def _collect_project_brief(
     project_id: str,
     runner: LeanRunner,
@@ -179,8 +204,7 @@ def _collect_project_brief(
     paper_dir = f"{ws}/paper"
     camp = store.get_latest_campaign(project_id, db_path=db_path)
     verifs = detail.get("verifications") or []
-    accepted = [v for v in verifs if v.get("status") == "accepted"]
-    best_v = next((v for v in accepted if v.get("mode") == "paranoid"), accepted[0] if accepted else (verifs[0] if verifs else None))
+    best_v = _select_best_verification(verifs)
     manuscripts = detail.get("manuscripts") or []
     approved_ms = next((m for m in manuscripts if m.get("status") == "approved"), manuscripts[0] if manuscripts else None)
 
@@ -207,11 +231,7 @@ def _collect_project_brief(
         c_detail = store.get_project_detail(cid, attempts_limit=0, db_path=db_path)
         c_ws = c_detail["workspace_path"].rstrip("/")
         c_verifs = c_detail.get("verifications") or []
-        c_accepted = [v for v in c_verifs if v.get("status") == "accepted"]
-        c_best_v = next(
-            (v for v in c_accepted if v.get("mode") == "paranoid"),
-            c_accepted[0] if c_accepted else (c_verifs[0] if c_verifs else None),
-        )
+        c_best_v = _select_best_verification(c_verifs)
         c_challenge = ""
         try:
             if runner.path_exists(f"{c_ws}/Challenge.lean"):
@@ -259,12 +279,8 @@ def _format_companion_workspaces_section(companions: list[dict[str, Any]], *, fo
         ),
     ]
     for comp in companions:
-        v = comp.get("verification") or {}
-        v_str = (
-            f"mode=`{v.get('mode', '')}`, status=`{v.get('status', '')}`, kernels=`{v.get('kernels', [])}`"
-            if v
-            else "no recorded verification"
-        )
+        v = comp.get("verification") or None
+        v_str = _format_verification_summary(v)
         lines.extend(
             [
                 f"### `{comp['project_id']}` — {comp['title']}",
@@ -369,7 +385,7 @@ def _build_author_prompt(
         "## Verification Certificate",
         f"- Challenge SHA-256: `{verif.get('challenge_sha256') or proj.get('challenge_sha256', '')}`",
         f"- Solution SHA-256: `{verif.get('solution_sha256', '')}`",
-        f"- Latest accepted verification: mode=`{verif.get('mode', '')}`, status=`{verif.get('status', '')}`, kernels=`{verif.get('kernels', [])}`",
+        f"- Latest accepted verification: {_format_verification_summary(verif or None)}",
     ]
     if ms:
         lines.extend([
@@ -467,7 +483,7 @@ def _build_referee_prompt(
         "## Verification Facts (Ground Truth)",
         f"- Challenge SHA-256: `{verif.get('challenge_sha256') or proj.get('challenge_sha256', '')}`",
         f"- Solution SHA-256: `{verif.get('solution_sha256', '')}`",
-        f"- Accepted verification: mode=`{verif.get('mode', '')}`, status=`{verif.get('status', '')}`, kernels=`{verif.get('kernels', [])}`",
+        f"- Accepted verification: {_format_verification_summary(verif or None)}",
     ])
     lines.extend(_format_companion_workspaces_section(brief.get("companions") or [], for_referee=True))
     lines.extend([

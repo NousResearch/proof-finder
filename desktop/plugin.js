@@ -865,7 +865,8 @@ function buildProofSummaryMarkdown(project) {
     `- **Challenge SHA-256:** \`${project.challenge_sha256}\``
   ]
   if (lv) {
-    lines.push(`- **Comparator gate:** ${lv.status} (${lv.mode})${lv.kernels?.length ? ` · kernels: ${lv.kernels.join(', ')}` : ''}`)
+    const customTag = lv.custom_comparator ? ' · custom comparator (unsandboxed)' : ''
+    lines.push(`- **Comparator gate:** ${lv.status} (${lv.mode})${customTag}${lv.kernels?.length ? ` · kernels: ${lv.kernels.join(', ')}` : ''}`)
   }
   lines.push('', '## Locked Challenge', '', '```lean', (project.challenge_code || '').trim(), '```', '', '## Proved Lemmas', '')
   for (const l of project.lemmas || []) {
@@ -2705,6 +2706,7 @@ function LemmaInspector({ project, lemmaId, modelOverride, rest, launchChat, cam
 
 function VerifiedCertificateCard({ project, onRunParanoid, comparatorRunning }) {
   const lv = project?.latest_verification
+  const isCustom = Boolean(lv?.custom_comparator)
   const kernels = lv?.kernels?.length ? lv.kernels : ['Lean 4', 'nanoda']
   const summaryMd = useMemo(() => buildProofSummaryMarkdown(project), [project])
   const rootLemma = (project?.lemmas || []).find(l => l.is_root) || (project?.lemmas || [])[0]
@@ -2751,8 +2753,15 @@ function VerifiedCertificateCard({ project, onRunParanoid, comparatorRunning }) 
                     children: [
                       jsx('span', {
                         className: 'text-[15px] font-semibold tracking-tight text-(--ui-text-primary)',
-                        children: 'Proof verified'
+                        children: isCustom ? 'Proof verified (custom comparator)' : 'Proof verified'
                       }),
+                      isCustom
+                        ? jsx(Badge, {
+                            variant: 'warn',
+                            size: 'xs',
+                            children: 'Unsandboxed custom comparator'
+                          })
+                        : null,
                       jsx('span', {
                         className: 'font-mono text-xs text-(--ui-text-tertiary)',
                         children: `Q.E.D. · ${(project.challenge_sha256 || '').slice(0, 12)}`
@@ -2761,7 +2770,9 @@ function VerifiedCertificateCard({ project, onRunParanoid, comparatorRunning }) 
                   }),
                   jsx('div', {
                     className: 'mt-1 text-xs leading-relaxed text-(--ui-text-secondary)',
-                    children: `Checked independently by ${kernels.join(' and ')} against Challenge.lean with standard axioms only (${axioms.join(', ')}).`
+                    children: isCustom
+                      ? `Checked via operator-configured custom comparator_command (unsandboxed — not default sandboxed lake comparator) against Challenge.lean with standard axioms only (${axioms.join(', ')}).${lv?.kernels?.length ? ` Kernels reported: ${lv.kernels.join(', ')}.` : ''}`
+                      : `Checked independently by ${kernels.join(' and ')} against Challenge.lean with standard axioms only (${axioms.join(', ')}).`
                   }),
                   jsxs('div', {
                     className: 'mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums text-(--ui-text-tertiary)',
@@ -2776,7 +2787,7 @@ function VerifiedCertificateCard({ project, onRunParanoid, comparatorRunning }) 
                         : null,
                       lv?.mode
                         ? jsx('span', {
-                            children: `Comparator mode: ${lv.mode}`
+                            children: `Comparator mode: ${lv.mode}${isCustom ? ' (custom, unsandboxed)' : ''}`
                           })
                         : null
                     ]
@@ -3029,7 +3040,10 @@ function CampaignControlStrip({ project, selectedLemma, modelOverride, rest, onR
   const workerStatusLine = useMemo(() => {
     if (!camp) return `${counts.closed}/${counts.total} lemmas proved · click Launch campaign to prove autonomously`
     const modelTag = camp.model_override ? ` · ${camp.model_override}` : ''
-    if (isVerified) return `All ${counts.total} lemmas verified by lake comparator${modelTag}`
+    if (isVerified) {
+      const via = project?.latest_verification?.custom_comparator ? 'custom comparator (unsandboxed)' : 'lake comparator'
+      return `All ${counts.total} lemmas verified by ${via}${modelTag}`
+    }
     if (isRunning) {
       if (activity?.current_summary) {
         const ago = activity.last_activity_at ? ` · updated ${formatEpochAgo(activity.last_activity_at)}` : ''
@@ -4770,7 +4784,7 @@ function ProofsPage({ rest, launchChat, storage }) {
                           latestV
                             ? jsx('span', {
                                 className: 'font-medium text-(--ui-text-primary)',
-                                children: `${statusMeta(latestV.status).label} (${latestV.mode})`
+                                children: `${statusMeta(latestV.status).label} (${latestV.mode}${latestV.custom_comparator ? ', custom' : ''})`
                               })
                             : allLemmasClosed
                               ? jsx(Button, {
@@ -5017,6 +5031,9 @@ function ProofsPage({ rest, launchChat, storage }) {
                                                 children: [
                                                   jsx(Badge, { variant: vm.variant, size: 'xs', children: vm.label }),
                                                   jsx('span', { className: 'font-medium text-(--ui-text-primary)', children: `Run #${v.id} (${v.mode})` }),
+                                                  v.custom_comparator
+                                                    ? jsx(Badge, { variant: 'warn', size: 'xs', children: 'Custom comparator (unsandboxed)' })
+                                                    : null,
                                                   v.exit_code !== null && v.exit_code !== undefined
                                                     ? jsx('span', { className: 'font-mono text-xs text-(--ui-text-tertiary)', children: `rc=${v.exit_code}` })
                                                     : null
@@ -5582,7 +5599,7 @@ function ProofStatusDirectiveCard({ attrs, rest, storage }) {
           lv
             ? jsx('span', {
                 className: 'text-(--ui-text-tertiary)',
-                children: `comparator: ${lv.status} (${lv.mode})`
+                children: `comparator: ${lv.status} (${lv.mode}${lv.custom_comparator ? ', custom' : ''})`
               })
             : null
         ]

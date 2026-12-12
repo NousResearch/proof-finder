@@ -66,6 +66,26 @@ config_schema:
     type: int
     default: 7200
     description: "Timeout in seconds for asynchronous lake comparator verification runs (paranoid runs allow at least 14400s)."
+  lean_num_threads:
+    type: int
+    default: 0
+    description: "Optional LEAN_NUM_THREADS cap exported to Lean and Lake commands (0 leaves Lake's default)."
+  lake_build_args:
+    type: str
+    default: ""
+    description: "Optional extra flags passed to lake build (for example '--wfail')."
+  extra_requires:
+    type: list
+    default: []
+    description: "Optional list of operator-approved Lake [[require]] entries ({name, path} with an absolute path and no '..' segments, or {name, git, rev?} with an https:// URL) added to new workspaces (or a JSON array string via PROOF_FINDER_EXTRA_REQUIRES). Also serves as the allowlist for tool-supplied extra_requires when allow_tool_extra_requires is false."
+  allow_tool_extra_requires:
+    type: bool
+    default: false
+    description: "Allow LLM-callable proof_create_project to add arbitrary extra_requires not listed in operator settings.extra_requires (default false: Lake dependencies execute arbitrary build code during lake update/build, so only operator-allowlisted entries are accepted unless explicitly enabled)."
+  comparator_command:
+    type: str
+    default: ""
+    description: "Optional operator-configured shell command overriding default sandboxed `lake comparator` ($1=mode, $2=log_path, $3=workspace_path; stdout/stderr are automatically appended to $log; must exit 0 and emit a standalone 'Your solution is okay!' line; runs are durably marked custom_comparator: true / unsandboxed)."
   paper_author_name:
     type: str
     default: "Hermes Agent"
