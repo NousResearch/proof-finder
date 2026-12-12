@@ -990,28 +990,55 @@ def _parse_accepted_kernels(output: str) -> list[str]:
 
 
 def _is_comparator_alive(runner: LeanRunner, log_path: str) -> Optional[bool]:
-    """Return True if the detached comparator for ``log_path`` is still alive, False if gone, None if unknown."""
+    """Return True if the detached comparator for ``log_path`` is still alive, False if gone, None if unknown.
+
+    Ownership comes from the pid file the launcher writes as its very first action. The probe
+    must not fall back to ``pgrep -f "$log_path"``: the probe's own shell carries the log path
+    in its argv, so a crashed run is reported as alive, its verification row stays ``running``
+    forever, and every later ``proof_verify`` for that project answers ``already_running``.
+    The pid file is authoritative; an unreachable log directory is "unknown" and the caller
+    decides by age.
+    """
     if not log_path:
         return None
     script = r"""
 log="$1"
 pidfile="${log}.pid"
-if [ -f "$pidfile" ]; then
-  pid="$(cat "$pidfile" 2>/dev/null | tr -dc '0-9')"
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    echo "ALIVE"
-    exit 0
-  fi
+logdir="$(dirname "$log")"
+# "Cannot examine" is not "gone": reporting DEAD for a directory this process may not search
+# would let reconciliation retire a comparator that is still running.
+if [ ! -d "$logdir" ]; then
+  echo "UNKNOWN"
+  exit 0
 fi
-for p in $(pgrep -f -- "$log" 2>/dev/null || true); do
-  if [ "$p" != "$$" ] && [ "$p" != "$PPID" ]; then
-    cmd="$(ps -p "$p" -o args= 2>/dev/null || true)"
-    case "$cmd" in
-      *pgrep*) ;;
-      *) echo "ALIVE"; exit 0 ;;
-    esac
-  fi
-done
+if [ ! -x "$logdir" ]; then
+  echo "UNKNOWN"
+  exit 0
+fi
+if [ ! -r "$pidfile" ]; then
+  if [ -e "$pidfile" ]; then echo "UNKNOWN"; else echo "DEAD"; fi
+  exit 0
+fi
+pid="$(tr -dc '0-9' < "$pidfile" 2>/dev/null)"
+if [ -z "$pid" ]; then
+  echo "UNKNOWN"
+  exit 0
+fi
+if ! kill -0 "$pid" 2>/dev/null; then
+  echo "DEAD"
+  exit 0
+fi
+if ! args="$(ps -p "$pid" -o args= 2>/dev/null)"; then
+  echo "UNKNOWN"
+  exit 0
+fi
+if [ -z "$args" ]; then
+  echo "UNKNOWN"
+  exit 0
+fi
+case "$args" in
+  *"$log"*) echo "ALIVE"; exit 0 ;;
+esac
 echo "DEAD"
 """
     try:
@@ -1029,7 +1056,12 @@ echo "DEAD"
 
 
 def _kill_comparator(runner: LeanRunner, log_path: str) -> None:
-    """Terminate the detached comparator process tree for ``log_path`` so timed-out runs never orphan."""
+    """Terminate the detached comparator process tree for ``log_path`` so timed-out runs never orphan.
+
+    Only the pid file is trusted. Killing every process whose argv mentions ``log_path`` would
+    also match the caller that passed the path in its own command line (and this probe's own
+    shell), i.e. a "cleanup" could terminate the process that asked for it.
+    """
     if not log_path:
         return
     script = r"""
@@ -1043,26 +1075,58 @@ kill_tree() {
   done
   kill "-$sig" "$p" 2>/dev/null || true
 }
-pids=""
-if [ -f "$pidfile" ]; then
-  p="$(cat "$pidfile" 2>/dev/null | tr -dc '0-9')"
-  [ -n "$p" ] && pids="$p"
-fi
-for p in $(pgrep -f -- "$log" 2>/dev/null || true); do
-  pids="$pids $p"
-done
-for p in $pids; do
-  kill_tree "$p" TERM
-done
+[ -f "$pidfile" ] || exit 0
+p="$(tr -dc '0-9' < "$pidfile" 2>/dev/null)"
+[ -n "$p" ] || exit 0
+kill_tree "$p" TERM
 sleep 1
-for p in $pids; do
-  kill_tree "$p" KILL
-done
+kill_tree "$p" KILL
 """
     try:
         runner.run_bash(script, args=[log_path], timeout=15)
     except Exception:
         pass
+
+
+RECONCILE_GRACE_SECONDS = 300.0
+
+
+def _workspace_missing(runner: LeanRunner, workspace: str) -> bool:
+    """True only when the workspace directory provably does not exist any more.
+
+    A probed run can outlive a reconcile call; retiring it because a path was momentarily
+    unreadable would throw away a verdict that the detached comparator still intends to write.
+    """
+    if not workspace:
+        return False
+    script = 'if [ -d "$1" ]; then echo PRESENT; else echo MISSING; fi'
+    try:
+        rc, out, _ = runner.run_bash(script, args=[workspace], timeout=10)
+    except Exception:
+        return False
+    return rc == 0 and (out or "").strip().splitlines()[-1:] == ["MISSING"]
+
+
+def _finalize_orphan(
+    running: dict[str, Any],
+    *,
+    project_id: str,
+    reason: str,
+    log_text: str = "",
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Close a ``running`` verification whose comparator is gone, so the project can verify again."""
+    tail = f"{log_text[-5500:]}\n{reason}".strip() if log_text else reason
+    finished = store.finish_verification(
+        verification_id=running["id"],
+        status="error",
+        exit_code=None,
+        kernels=_parse_accepted_kernels(log_text),
+        output_tail=tail,
+        db_path=db_path,
+    )
+    emit_event("verification.finished", {"project_id": project_id, "verification_id": running["id"]})
+    return finished
 
 
 def reconcile_running_verification(
@@ -1082,12 +1146,21 @@ def reconcile_running_verification(
         return None
     log_path = str(running.get("log_path") or "").strip()
     if not log_path:
-        return running
+        # Without a log path the run can never be monitored: keeping the row ``running`` only
+        # blocks every later proof_verify for this project.
+        return _finalize_orphan(
+            running,
+            project_id=project_id,
+            reason="[Verification row has no comparator log; marked errored so a fresh run can start.]",
+            db_path=db_path,
+        )
 
     try:
         r = runner or LeanRunner(load_runner_config())
-    except Exception:
-        return running
+    except Exception as exc:
+        # A broken runner configuration says nothing about the comparator's state, and the
+        # comparator may still be running for hours; every proof_verify path reports the failure.
+        return {**running, "reconcile_note": f"runner unavailable: {exc}"}
 
     exit_path = f"{log_path}.exit"
     exit_code: Optional[int] = None
@@ -1123,25 +1196,30 @@ def reconcile_running_verification(
         emit_event("verification.finished", {"project_id": project_id, "verification_id": running["id"]})
         return finished
 
-    # If the record has been running > 5 min with no exit marker and its workspace comparator process
-    # is no longer alive, mark it errored so a fresh verification can be started cleanly.
+    # If the record has been running past the grace window with no exit marker and no live
+    # owner, mark it errored so a fresh verification can be started cleanly.
     age_s = time.time() - float(running.get("started_at") or 0.0)
-    if age_s > 300:
+    if age_s > RECONCILE_GRACE_SECONDS:
         alive = _is_comparator_alive(r, log_path)
         if alive is False:
-            finished = store.finish_verification(
-                verification_id=running["id"],
-                status="error",
-                exit_code=None,
-                kernels=_parse_accepted_kernels(log_text),
-                output_tail=(
-                    log_text[-5500:]
-                    + "\n[Comparator worker process exited without writing a final verdict; retry proof_verify.]"
-                ).strip(),
+            return _finalize_orphan(
+                running,
+                project_id=project_id,
+                reason="[Comparator worker process exited without writing a final verdict; retry proof_verify.]",
+                log_text=log_text,
                 db_path=db_path,
             )
-            emit_event("verification.finished", {"project_id": project_id, "verification_id": running["id"]})
-            return finished
+        if alive is None:
+            workspace = str((store.get_project(project_id, db_path=db_path) or {}).get("workspace_path") or "")
+            if _workspace_missing(r, workspace):
+                return _finalize_orphan(
+                    running,
+                    project_id=project_id,
+                    reason="[Comparator workspace directory no longer exists; retry proof_verify once it is recreated.]",
+                    log_text=log_text,
+                    db_path=db_path,
+                )
+            return {**running, "reconcile_note": "comparator ownership unknown; left running"}
     return running
 
 
@@ -1168,15 +1246,16 @@ def start_comparator(
     r = runner or LeanRunner(load_runner_config())
     ws = proj["workspace_path"].rstrip("/")
 
-    # Guard against spawning a duplicate comparator if a prior detached process is still live in this workspace.
-    if _is_comparator_alive(r, f"{ws}/logs/comparator-") is True:
-        detail = store.get_project_detail(project_id, db_path=db_path) or {}
-        for v in detail.get("verifications") or []:
-            if str(v.get("status") or "") in ("accepted", "rejected"):
-                continue
-            lp = str(v.get("log_path") or "").strip()
-            if lp and _is_comparator_alive(r, lp) is True:
-                return {"verification": v, "already_running": True}
+    # Never spawn a second comparator in the same workspace: if an earlier verification still owns
+    # a live comparator process - even one already marked error - report it instead of starting a
+    # duplicate. (The old form probed a truncated ``comparator-`` prefix first, which no real run's
+    # pid file is ever named after; the per-verification probe below is the real check.)
+    for prev in (store.get_project_detail(project_id, db_path=db_path) or {}).get("verifications") or []:
+        if str(prev.get("status") or "") in ("accepted", "rejected"):
+            continue
+        prev_log = str(prev.get("log_path") or "").strip()
+        if prev_log and _is_comparator_alive(r, prev_log) is True:
+            return {"verification": prev, "already_running": True}
 
     integrity = check_challenge_integrity(proj, runner=r)
     if not integrity["intact"]:
