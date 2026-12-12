@@ -10,6 +10,7 @@ confidentiality and resource limits that ``runner.math_python`` must keep.
 from __future__ import annotations
 
 import importlib
+import os
 import shutil
 
 import pytest
@@ -83,3 +84,73 @@ def test_math_python_keeps_workspace_visible_inside_masked_home(tmp_path, monkey
         pytest.skip("bwrap cannot create a namespace in this environment")
     assert result["ok"] is True, result
     assert "marker True" in result["stdout"], result["stdout"]
+
+
+def test_math_python_runs_in_its_own_pid_namespace(tmp_path, pf_pkg):
+    """Without PID isolation /proc/<host-pid>/root hands back the masked home directory."""
+    runner_mod, runner = _runner(pf_pkg, str(tmp_path / "ws"))
+    code = "import os\nprint('proc_entries', len(os.listdir('/proc')))\n"
+
+    result = runner.run_math_python(code, timeout=30)
+
+    if result["sandbox"] != "bwrap":
+        pytest.skip("bwrap cannot create a namespace in this environment")
+    assert result["ok"] is True, result
+    assert "proc_entries 0" in result["stdout"], result["stdout"]
+
+
+def test_math_python_masks_directories_outside_home(tmp_path, monkeypatch, pf_pkg):
+    """Container images keep credentials outside $HOME; PF_SANDBOX_MASK must hide them."""
+    secrets = tmp_path / "agent-state"
+    secrets.mkdir()
+    (secrets / "token").write_text("api-key\n", encoding="utf-8")
+    monkeypatch.setenv("PF_SANDBOX_MASK", str(secrets))
+
+    runner_mod, runner = _runner(pf_pkg, str(tmp_path / "ws"))
+    code = (
+        "import os\n"
+        f"p = {str(secrets / 'token')!r}\n"
+        "try:\n"
+        "    print('len', len(open(p).read()))\n"
+        "except OSError:\n"
+        "    print('blocked')\n"
+    )
+
+    result = runner.run_math_python(code, timeout=30)
+
+    if result["sandbox"] != "bwrap":
+        pytest.skip("bwrap cannot create a namespace in this environment")
+    assert result["ok"] is True, result
+    assert "len 0" in result["stdout"] or "blocked" in result["stdout"], result["stdout"]
+
+
+def test_math_python_refuses_a_workspace_that_contains_home(tmp_path, monkeypatch, pf_pkg):
+    """Masking $HOME would hide the workspace; re-exposing it would undo the mask. Refuse."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    runner_mod, runner = _runner(pf_pkg, str(fake_home))
+    result = runner.run_math_python("print('SHOULD NOT RUN')", timeout=30)
+
+    assert result["sandbox"] == "refused", result
+    assert result["ok"] is False
+    assert "SHOULD NOT RUN" not in result["stdout"]
+    assert "refusing to sandbox" in result["stderr"], result["stderr"]
+
+
+def test_math_python_fails_closed_when_namespaces_are_rejected(tmp_path, monkeypatch, pf_pkg):
+    """A rejected flag must not degrade into unsandboxed execution."""
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    fake = shim / "bwrap"
+    fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim}:{os.environ.get('PATH', '')}")
+
+    runner_mod, runner = _runner(pf_pkg, str(tmp_path / "ws"))
+    result = runner.run_math_python("print('SHOULD NOT RUN')", timeout=30)
+
+    assert result["sandbox"] == "refused", result
+    assert result["ok"] is False
+    assert "SHOULD NOT RUN" not in result["stdout"]

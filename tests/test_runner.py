@@ -84,8 +84,8 @@ def test_probe_environment_reports_working_bwrap(tmp_path, monkeypatch, pf_pkg):
     assert env["bwrap_error"] == ""
 
 
-def test_math_python_falls_back_when_bwrap_cannot_create_namespace(tmp_path, monkeypatch, pf_pkg):
-    """When bwrap is installed but blocked by AppArmor/seccomp, math_python falls back cleanly."""
+def test_math_python_refuses_to_run_when_bwrap_cannot_create_namespace(tmp_path, monkeypatch, pf_pkg):
+    """A blocked sandbox must fail closed: running the snippet anyway is the silent leak."""
     runner_mod = importlib.import_module(f"{pf_pkg}.runner")
 
     fake_bin = tmp_path / "bin"
@@ -100,7 +100,7 @@ def test_math_python_falls_back_when_bwrap_cannot_create_namespace(tmp_path, mon
     )
     result = runner.run_math_python("print('answer=' + str(6 * 7))\n", timeout=30)
 
-    assert result["ok"] is True, result
-    assert result["sandbox"] == "subprocess"
-    assert "answer=42" in result["stdout"]
-    assert "No permissions" not in result["stderr"]
+    assert result["ok"] is False, result
+    assert result["sandbox"] == "refused"
+    assert "answer=42" not in result["stdout"]
+    assert "PF_ALLOW_UNSANDBOXED=1" in result["stderr"], result["stderr"]
