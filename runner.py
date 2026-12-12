@@ -564,53 +564,161 @@ ws_root="$1"
 case "$ws_root" in
   "~"*) ws_root="$HOME${ws_root#\~}" ;;
 esac
-py="$ws_root/.pyvenv/bin/python"
-if [ ! -x "$py" ]; then
-  py="$(command -v python3 || command -v python)"
+home_real="${HOME:-/root}"
+# Refuse a workspace that contains $HOME: masking the home directory would hide the workspace
+# itself, and re-exposing it would hand back every credential the mask exists to protect.
+if [ "$ws_root" = "/" ] || [ "$ws_root" = "$home_real" ]; then
+  printf '__PF_SANDBOX=refused\n' >&2
+  echo "refusing to sandbox: workspaces_root ($ws_root) contains HOME ($home_real); point it at a dedicated directory such as \$HOME/proof-finder-workspaces" >&2
+  exit 2
 fi
-if [ -z "$py" ]; then
-  echo "python3 not found in runner environment" >&2
-  exit 127
-fi
-# Isolate the sandbox from the host interpreter's import environment. An
-# inherited PYTHONPATH would put a foreign site-packages ahead of the venv's
-# own packages, breaking compiled extensions (wrong ABI) and making pip treat
-# host packages as already installed.
+case "$home_real/" in
+  "$ws_root"/*)
+    printf '__PF_SANDBOX=refused\n' >&2
+    echo "refusing to sandbox: workspaces_root ($ws_root) is an ancestor of HOME ($home_real); point it at a dedicated directory inside HOME" >&2
+    exit 2
+    ;;
+esac
+# Isolate the sandbox from the host interpreter's import environment. An inherited PYTHONPATH
+# would put a foreign site-packages ahead of the venv's own packages, breaking compiled
+# extensions (wrong ABI) and making pip treat host packages as already installed.
 unset PYTHONPATH PYTHONHOME
+# Pick an interpreter that survives the home mask. A pyenv/venv shim under $HOME passes `-x`
+# here and then vanishes inside the sandbox, which used to downgrade the run to no isolation
+# at all; resolve the real path and skip anything that only exists inside the masked home
+# unless it lives in the workspace root that gets re-exposed.
+pick_py() {
+  for cand in "$ws_root/.pyvenv/bin/python" "$(command -v python3 2>/dev/null)" "$(command -v python 2>/dev/null)" /usr/bin/python3 /usr/local/bin/python3; do
+    [ -n "$cand" ] && [ -x "$cand" ] || continue
+    real="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
+    case "$real" in
+      "$home_real"/*)
+        case "$real" in "$ws_root"/*) ;; *) continue ;; esac
+        ;;
+    esac
+    printf '%s' "$cand"
+    return 0
+  done
+  return 1
+}
+if ! py="$(pick_py)"; then
+  printf '__PF_SANDBOX=refused\n' >&2
+  echo "refusing to sandbox: no python interpreter is reachable outside the masked home directory (looked at $ws_root/.pyvenv/bin/python, python3 on PATH, /usr/bin/python3, /usr/local/bin/python3)" >&2
+  exit 2
+fi
+# Harden the namespace before the probe: the probe below must exercise the exact flag
+# set the real run uses, otherwise a kernel that rejects one of the masks would make the
+# tool fall back to an unsandboxed subprocess without anyone noticing.
+SBX=(
+  --ro-bind / /
+  --dev /dev
+  --tmpfs /tmp
+)
+# Read-only is not confidential: a bare `--ro-bind / /` still exposes the invoking user's
+# SSH keys, cloud credentials, .netrc/.git-credentials and agent auth stores to any snippet
+# a model writes. Mask the home directory wholesale, then re-expose only the workspace root
+# the sandbox legitimately needs (the venv interpreter and its site-packages live there).
+if [ -d "$home_real" ]; then
+  SBX+=(--tmpfs "$home_real")
+  if [ -d "$ws_root" ]; then
+    SBX+=(--ro-bind "$ws_root" "$ws_root")
+  fi
+fi
+if [ -d /root ] && [ "$home_real" != "/root" ]; then
+  SBX+=(--tmpfs /root)
+fi
+# $XDG_RUNTIME_DIR (/run/user/<uid>) carries the rootless Docker and Podman sockets, the session
+# dbus and the login keyring. Pathname sockets stay connectable across a network namespace, so the
+# whole directory is masked instead of the rootful socket paths alone.
+if [ -d /run/user ]; then
+  SBX+=(--tmpfs /run/user)
+fi
+for sock in /run/docker.sock /run/podman/podman.sock /var/run/docker.sock; do
+  if [ -e "$sock" ]; then
+    SBX+=(--ro-bind /dev/null "$sock")
+  fi
+done
+# Credentials do not always live under $HOME: container images with a shared /opt/data, mounted
+# agent state and CI caches keep them elsewhere. PF_SANDBOX_MASK lists those directories
+# (colon-separated) and each is masked exactly like the home directory.
+if [ -n "${PF_SANDBOX_MASK:-}" ]; then
+  old_ifs="$IFS"
+  IFS=':'
+  for extra in $PF_SANDBOX_MASK; do
+    [ -n "$extra" ] || continue
+    # Resolve symlinks: bwrap cannot mount over a symlink destination, and a link usually
+    # points at the directory whose contents actually need hiding.
+    real="$(readlink -f "$extra" 2>/dev/null || true)"
+    [ -n "$real" ] || continue
+    case "$real" in
+      "/"|"$ws_root"|"$ws_root"/*) continue ;;
+    esac
+    case "$ws_root" in
+      "$real"/*) continue ;;
+    esac
+    if [ -d "$real" ]; then
+      SBX+=(--tmpfs "$real")
+    elif [ -f "$real" ]; then
+      SBX+=(--ro-bind /dev/null "$real")
+    fi
+  done
+  IFS="$old_ifs"
+fi
+SBX+=(--unshare-net --die-with-parent --chdir /tmp)
+# PID isolation is mandatory. Without it a snippet keeps the host PID space, and
+# /proc/<host-pid>/root hands back the very home directory the masks above hide. Mounting a fresh
+# procfs inside the nested namespace is refused on some kernels/AppArmor profiles, so the sandbox
+# takes a pid namespace with an empty /proc instead: numpy and sympy do not need procfs, and
+# os.cpu_count() falls back to sched_getaffinity.
+SBX_PID=("${SBX[@]}" --unshare-user --unshare-pid --tmpfs /proc)
+SBX_PID_NOUSER=("${SBX[@]}" --unshare-pid --tmpfs /proc)
+# Cap what a generated snippet can do to the host: no multi-gigabyte allocations, no CPU
+# monopolising, no growing files. RLIMIT_NPROC is skipped under a real uid 0 because the kernel
+# does not enforce it there (CAP_SYS_RESOURCE bypasses the per-user task count) - a root runner
+# needs a cgroup pids limit instead. It counts tasks, threads included, so the headroom is
+# derived from the live task count of this account; a fixed number makes the sandbox unable to fork.
+tasks_now="$(ps -u "$(id -u)" -L --no-headers 2>/dev/null | wc -l)"
+ulimit -t 120 2>/dev/null || true
+ulimit -v 4000000 2>/dev/null || true
+ulimit -f 131072 2>/dev/null || true
+if [ "$(id -u)" -ne 0 ] && [ "${tasks_now:-0}" -gt 0 ] 2>/dev/null; then
+  ulimit -u "$((tasks_now + 512))" 2>/dev/null || true
+fi
+# Probe with exactly the flags the real run will use. An unavailable sandbox fails closed: turning
+# a rejected flag into unsandboxed execution is the silent failure this whole block prevents.
+sandbox_state="bubblewrap not installed"
 use_bwrap=0
+SBX_RUN=()
 if command -v bwrap >/dev/null 2>&1; then
-  if bwrap \
-    --ro-bind / / \
-    --dev /dev \
-    --proc /proc \
-    --tmpfs /tmp \
-    --unshare-net \
-    --die-with-parent \
-    --chdir /tmp \
-    -- /bin/sh -c : </dev/null >/dev/null 2>&1; then
+  sandbox_state="bubblewrap rejected the required namespaces"
+  if bwrap "${SBX_PID[@]}" --setenv PF_PY "$py" -- /bin/sh -c 'test -x "$PF_PY"' \
+      </dev/null >/dev/null 2>&1; then
+    SBX_RUN=("${SBX_PID[@]}")
+    use_bwrap=1
+  elif bwrap "${SBX_PID_NOUSER[@]}" --setenv PF_PY "$py" -- /bin/sh -c 'test -x "$PF_PY"' \
+      </dev/null >/dev/null 2>&1; then
+    SBX_RUN=("${SBX_PID_NOUSER[@]}")
     use_bwrap=1
   fi
 fi
 if [ "$use_bwrap" -eq 1 ]; then
   printf '__PF_SANDBOX=bwrap\n' >&2
-  exec bwrap \
-    --ro-bind / / \
-    --dev /dev \
-    --proc /proc \
-    --tmpfs /tmp \
-    --unshare-net \
-    --die-with-parent \
-    --chdir /tmp \
+  exec bwrap "${SBX_RUN[@]}" \
     --setenv HOME /tmp \
     --setenv PYTHONDONTWRITEBYTECODE 1 \
     -- "$py" -
-else
+fi
+if [ "${PF_ALLOW_UNSANDBOXED:-0}" = "1" ]; then
   printf '__PF_SANDBOX=subprocess\n' >&2
   tmpd="$(mktemp -d)"
   trap 'rm -rf "$tmpd"' EXIT
   cd "$tmpd"
   HOME="$tmpd" PYTHONDONTWRITEBYTECODE=1 "$py" -
+  exit $?
 fi
+printf '__PF_SANDBOX=refused\n' >&2
+echo "refusing to run math_python without isolation: $sandbox_state (set PF_ALLOW_UNSANDBOXED=1 to override deliberately)" >&2
+exit 2
 """
         try:
             rc, out, err = self.run_bash(
