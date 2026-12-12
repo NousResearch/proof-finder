@@ -1100,9 +1100,9 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                 "Turn a proved lemma into a Mathlib contribution bundle: a lint-gated `<Name>.lean` "
                 "(copyright header, docstring, dependencies), a machine-readable provenance record, "
                 "and a pull-request body containing the AI-disclosure block Mathlib requires. "
-                "Refuses to write when the lemma is unproved, contains `sorry`, carries non-standard "
-                "axioms, is not comparator-verified for the locked challenge, or violates Mathlib "
-                "naming conventions."
+                "Refuses to write when the lemma or any exported dependency is unproved, contains "
+                "`sorry`, carries non-standard axioms, changed after the accepted comparator run that "
+                "covered it, or violates Mathlib naming conventions."
             ),
             "parameters": {
                 "type": "object",

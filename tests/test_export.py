@@ -502,3 +502,27 @@ def test_export_tool_handler_tolerates_dispatcher_metadata(pf_db, pf_pkg, tmp_pa
     )
 
     assert payload["written"] is True, payload
+
+
+def test_export_tool_reports_blockers_instead_of_writing(pf_db, pf_pkg, tmp_path):
+    """A refused export still answers the caller, with every blocker and no files on disk."""
+    store, _ = _modules(pf_pkg)
+    _project(store, pf_db)
+    tools = importlib.import_module(f"{pf_pkg}.pf_tools")
+    specs = {name: handler for name, _, handler in tools.TOOL_SPECS}
+
+    payload = json.loads(
+        specs["proof_export_mathlib"](
+            {
+                "project_id": "p1",
+                "lemma": "dvd_add_closure",
+                "out_dir": str(tmp_path / "refused"),
+                "docstring": "",
+                "author": "Test Author",
+            }
+        )
+    )
+
+    assert payload["written"] is False
+    assert any("docstring is required" in item for item in payload["blockers"])
+    assert not (tmp_path / "refused").exists()
