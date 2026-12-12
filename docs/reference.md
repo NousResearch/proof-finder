@@ -13,7 +13,7 @@ by `proof-finder`.
 | `lean_check` | Elaborate Lean 4 code in the persistent warm LSP (supports project-less scratch mode for Phase 0) |
 | `lean_goal` | Inspect `$/lean/plainGoal`, term goal, and optional hover info at `(line, col)` |
 | `lean_search` | Ripgrep Mathlib and workspace `src/` for declaration signatures and exact `import` lines |
-| `math_python` | Run pure-Python numerical, symbolic, or SMT experiments inside a read-only networkless `bwrap` sandbox |
+| `math_python` | Run pure-Python numerical, symbolic, or SMT experiments inside a networkless `bwrap` sandbox: read-only root, masked home directory, no daemon sockets, capped memory/CPU/process count |
 | `proof_write_manuscript` | Create, revise, or supersede a Phase A proof manuscript (enforces max 2 active `drafting` manuscripts) |
 | `proof_review_manuscript` | Record an Adversarial Referee verdict (`approved`, `needs_revision`, or `refuted`) on a manuscript |
 | `proof_compile_blueprint` | Bulk-create 10–120 stubbed Lean modules and `src/Main.lean` for Phase B parallel formalization |

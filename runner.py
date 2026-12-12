@@ -577,30 +577,67 @@ fi
 # own packages, breaking compiled extensions (wrong ABI) and making pip treat
 # host packages as already installed.
 unset PYTHONPATH PYTHONHOME
+# Harden the namespace before the probe: the probe below must exercise the exact flag
+# set the real run uses, otherwise a kernel that rejects one of the masks would make the
+# tool fall back to an unsandboxed subprocess without anyone noticing.
+home_real="${HOME:-/root}"
+SBX=(
+  --ro-bind / /
+  --dev /dev
+  --proc /proc
+  --tmpfs /tmp
+)
+# Read-only is not confidential: a bare `--ro-bind / /` still exposes the invoking user's
+# SSH keys, cloud credentials, .netrc/.git-credentials and agent auth stores to any snippet
+# a model writes. Mask the home directory wholesale, then re-expose only the workspace root
+# the sandbox legitimately needs (the venv interpreter and its site-packages live there).
+if [ -d "$home_real" ] && [ "$home_real" != "/" ] && [ "$ws_root" != "$home_real" ]; then
+  if [ "${ws_root#"$home_real"/}" != "$ws_root" ]; then
+    SBX+=(--tmpfs "$home_real" --ro-bind "$ws_root" "$ws_root")
+  else
+    SBX+=(--tmpfs "$home_real")
+  fi
+fi
+if [ -d /root ] && [ "$home_real" != "/root" ]; then
+  SBX+=(--tmpfs /root)
+fi
+# A read-only bind of the daemon socket is still a full container escape.
+for sock in /var/run/docker.sock /run/docker.sock /run/podman/podman.sock; do
+  if [ -e "$sock" ]; then
+    SBX+=(--ro-bind /dev/null "$sock")
+  fi
+done
+SBX+=(--unshare-net --die-with-parent --chdir /tmp)
+# PID isolation is optional: some kernels/AppArmor profiles refuse to mount a fresh
+# /proc inside the nested namespace (EACCES). Prefer it, fall back without it, and
+# probe with exactly the flags the real run will use.
+SBX_PID=("${SBX[@]}" --unshare-pid)
+# Cap what a generated snippet can do to the host: no fork bombs, no multi-gigabyte
+# allocations, no CPU monopolising, no growing files. RLIMIT_NPROC counts tasks
+# (threads included), so the headroom is derived from the live task count of this
+# account; guessing a fixed number makes the sandbox itself unable to fork.
+tasks_now="$(ps -u "$(id -u)" -L --no-headers 2>/dev/null | wc -l)"
+ulimit -t 120 2>/dev/null || true
+ulimit -v 4000000 2>/dev/null || true
+ulimit -f 131072 2>/dev/null || true
+if [ "${tasks_now:-0}" -gt 0 ] 2>/dev/null; then
+  ulimit -u "$((tasks_now + 512))" 2>/dev/null || true
+fi
 use_bwrap=0
+SBX_RUN=("${SBX[@]}")
 if command -v bwrap >/dev/null 2>&1; then
-  if bwrap \
-    --ro-bind / / \
-    --dev /dev \
-    --proc /proc \
-    --tmpfs /tmp \
-    --unshare-net \
-    --die-with-parent \
-    --chdir /tmp \
-    -- /bin/sh -c : </dev/null >/dev/null 2>&1; then
+  if bwrap "${SBX_PID[@]}" --setenv PF_PY "$py" -- /bin/sh -c 'test -x "$PF_PY"' \
+      </dev/null >/dev/null 2>&1; then
+    SBX_RUN=("${SBX_PID[@]}")
+    use_bwrap=1
+  elif bwrap "${SBX[@]}" --setenv PF_PY "$py" -- /bin/sh -c 'test -x "$PF_PY"' \
+      </dev/null >/dev/null 2>&1; then
     use_bwrap=1
   fi
 fi
 if [ "$use_bwrap" -eq 1 ]; then
   printf '__PF_SANDBOX=bwrap\n' >&2
-  exec bwrap \
-    --ro-bind / / \
-    --dev /dev \
-    --proc /proc \
-    --tmpfs /tmp \
-    --unshare-net \
-    --die-with-parent \
-    --chdir /tmp \
+  exec bwrap "${SBX_RUN[@]}" \
     --setenv HOME /tmp \
     --setenv PYTHONDONTWRITEBYTECODE 1 \
     -- "$py" -
