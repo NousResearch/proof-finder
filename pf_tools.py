@@ -750,7 +750,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                     "include_code": {"type": "boolean", "description": "Include full Lean code for every lemma (default false — keeps large DAGs compact)."},
                     "all_lemmas": {"type": "boolean", "description": "Return every proved lemma in full instead of compact proved_index mode (default false)."},
                     "attempts_limit": {"type": "integer", "description": "Max recent attempts to include (default 20)."},
-                    "include_environment": {"type": "boolean", "description": "Probe WSL/Lean/Mathlib runner health when listing projects."},
+                    "include_environment": {"type": "boolean", "description": "Probe local/WSL/SSH Lean and Mathlib runner health when listing projects."},
                 },
             },
         },

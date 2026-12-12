@@ -180,3 +180,168 @@ def test_ssh_spawn_detached_bash_uses_nohup_and_returns_remote_pid(pf_pkg):
     assert "nohup" in seen["script"]
     assert seen["args"][1] == "/content/ws"
     assert seen["args"][2] == "--paranoid"
+
+
+def test_ssh_control_socket_dir_per_uid_0700_and_fallback(monkeypatch, pf_pkg):
+    """ControlMaster sockets live in a 0700 per-UID dir (<100 bytes) with symlink/owner fallback."""
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    uid = getattr(os, "getuid", lambda: 0)()
+
+    # 1. Normal deterministic per-UID 0700 directory under a short temp dir.
+    short_root = Path(tempfile.mkdtemp(prefix="pf-t-", dir="/tmp" if Path("/tmp").is_dir() else None))
+    try:
+        monkeypatch.setattr(tempfile, "gettempdir", lambda: str(short_root))
+        runner_mod._SSH_CONTROL_FALLBACK_DIRS.clear()
+        r = runner_mod.LeanRunner(
+            runner_mod.RunnerConfig(mode="ssh", ssh_target="colab-very-long-hostname.example.internal")
+        )
+        sock_path = Path(r._ssh_control_path())
+        assert len(str(sock_path)) < 100
+        assert sock_path.name.endswith(".sock")
+        assert len(sock_path.stem) == 12
+        sock_dir = sock_path.parent
+        assert sock_dir == short_root / f"pf-ssh-{uid}"
+        st = os.lstat(sock_dir)
+        assert stat.S_ISDIR(st.st_mode)
+        assert not stat.S_ISLNK(st.st_mode)
+        assert stat.S_IMODE(st.st_mode) == 0o700
+        if hasattr(os, "getuid"):
+            assert st.st_uid == uid
+
+        # 2. Symlink at deterministic path must NOT be followed; falls back to cached private mkdtemp.
+        shutil.rmtree(sock_dir)
+        decoy = short_root / "decoy"
+        decoy.mkdir()
+        sock_dir.symlink_to(decoy)
+        fb_sock1 = Path(r._ssh_control_path())
+        fb_sock2 = Path(r._ssh_control_path())
+        assert fb_sock1 == fb_sock2
+        assert fb_sock1.parent != sock_dir
+        assert fb_sock1.parent != decoy
+        assert len(str(fb_sock1)) < 100
+        fb_st = os.lstat(fb_sock1.parent)
+        assert stat.S_ISDIR(fb_st.st_mode)
+        assert stat.S_IMODE(fb_st.st_mode) == 0o700
+
+        # 3. Foreign-UID directory must also trigger private mkdtemp fallback.
+        if hasattr(os, "getuid"):
+            sock_dir.unlink()
+            sock_dir.mkdir(mode=0o700)
+            runner_mod._SSH_CONTROL_FALLBACK_DIRS.clear()
+            real_lstat = os.lstat
+
+            class _FakeStat:
+                def __init__(self, inner, st_uid):
+                    self._inner = inner
+                    self.st_uid = st_uid
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            def fake_lstat(p, *args, **kwargs):
+                st_res = real_lstat(p, *args, **kwargs)
+                if not kwargs.get("dir_fd") and Path(p) == sock_dir:
+                    return _FakeStat(st_res, uid + 9999)
+                return st_res
+
+            monkeypatch.setattr(os, "lstat", fake_lstat)
+            try:
+                fb_owner = Path(r._ssh_control_path())
+            finally:
+                monkeypatch.setattr(os, "lstat", real_lstat)
+            assert fb_owner.parent != sock_dir
+            assert len(str(fb_owner)) < 100
+            assert stat.S_IMODE(real_lstat(fb_owner.parent).st_mode) == 0o700
+    finally:
+        runner_mod._SSH_CONTROL_FALLBACK_DIRS.clear()
+        shutil.rmtree(short_root, ignore_errors=True)
+
+
+def test_ssh_extra_args_malformed_quote_graceful_fallback(monkeypatch, caplog, pf_pkg):
+    """Unbalanced quotes in PROOF_FINDER_SSH_EXTRA_ARGS warn and fall back to empty tuple."""
+    import logging
+
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    monkeypatch.setenv("PROOF_FINDER_RUNNER_MODE", "ssh")
+    monkeypatch.setenv("PROOF_FINDER_SSH_TARGET", "colab-proofs")
+    monkeypatch.setenv("PROOF_FINDER_SSH_EXTRA_ARGS", '-i "/unclosed/quote')
+
+    with caplog.at_level(logging.WARNING, logger=runner_mod.__name__):
+        cfg = runner_mod.load_runner_config()
+
+    assert cfg.ssh_extra_args == ()
+    assert any("ssh_extra_args" in rec.message for rec in caplog.records)
+
+
+def test_file_sha256_shasum_fallback(tmp_path, pf_pkg):
+    """Non-local file_sha256 falls back to `shasum -a 256` when `sha256sum` is absent."""
+    import hashlib
+    import subprocess
+
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    sample = tmp_path / "challenge.lean"
+    payload = b"theorem demo : True := trivial\n"
+    sample.write_bytes(payload)
+    expected = hashlib.sha256(payload).hexdigest()
+
+    # Create a tiny bin dir exposing a fake shasum and masking sha256sum via PATH.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_shasum = fake_bin / "shasum"
+    fake_shasum.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-a" ] && [ "$2" = "256" ]; then\n'
+        f'  printf "%s  %s\\n" "{expected}" "$3"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_shasum.chmod(0o755)
+    # Also provide awk in fake_bin (symlink to system awk) so PATH contains no sha256sum.
+    import shutil
+
+    awk_path = shutil.which("awk")
+    bash_path = shutil.which("bash")
+    assert awk_path is not None and bash_path is not None
+    (fake_bin / "awk").symlink_to(awk_path)
+
+    r = runner_mod.LeanRunner(runner_mod.RunnerConfig(mode="ssh", ssh_target="box"))
+
+    def local_no_sha256sum(script, *, args=None, cwd=None, stdin_text=None, timeout=120):
+        env = dict(os.environ)
+        env["PATH"] = str(fake_bin)
+        proc = subprocess.run(
+            [bash_path, "-c", script, "_"] + list(args or []),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
+    r.run_bash = local_no_sha256sum
+    assert r.file_sha256(str(sample)) == expected
+
+
+def test_paper_pipeline_ssh_hint_quotes_extra_args_and_paths(pf_pkg):
+    """_wsl_hint_block quotes ssh_extra_args, target, and paper_dir safely."""
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    paper_mod = importlib.import_module(f"{pf_pkg}.paper_pipeline")
+
+    r = runner_mod.LeanRunner(
+        runner_mod.RunnerConfig(
+            mode="ssh",
+            ssh_target="colab-proofs",
+            ssh_extra_args=("-i", "/path/with space/id_ed25519", "-p", "2222"),
+        )
+    )
+    hint = paper_mod._wsl_hint_block("/content/my ws", "/content/my ws/paper", r)
+    assert "-i '/path/with space/id_ed25519' -p 2222" in hint
+    assert "-- colab-proofs" in hint
+    assert "'/content/my ws/paper'" in hint

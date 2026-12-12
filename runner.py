@@ -1,4 +1,4 @@
-"""Command and file bridge for Lean 4 / Lake execution (native Linux/macOS or Windows WSL).
+"""Command and file bridge for Lean 4 / Lake execution (native Linux/macOS, Windows WSL, or remote SSH).
 
 All dynamic arguments pass as argv or stdin, never interpolated into shell strings.
 """
@@ -6,10 +6,12 @@ All dynamic arguments pass as argv or stdin, never interpolated into shell strin
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import platform
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -17,6 +19,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+_SSH_CONTROL_DIR_LOCK = threading.Lock()
+_SSH_CONTROL_FALLBACK_DIRS: dict[tuple[str, int], Path] = {}
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DEFAULT_LEAN_TOOLCHAIN = "leanprover/lean4:v4.35.0"
@@ -79,7 +86,79 @@ def _parse_extra_args(raw: Any) -> tuple[str, ...]:
     text = str(raw).strip()
     if not text:
         return ()
-    return tuple(shlex.split(text))
+    try:
+        return tuple(shlex.split(text))
+    except ValueError as exc:
+        logger.warning("Ignoring malformed ssh_extra_args %r: %s", text, exc)
+        return ()
+
+
+def _verify_private_dir(path: Path, uid: int) -> bool:
+    """Return True iff ``path`` is a non-symlink directory owned by ``uid`` with 0700 perms."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if hasattr(os, "getuid") and st.st_uid != uid:
+        return False
+    if hasattr(os, "O_NOFOLLOW") and hasattr(os, "fchmod"):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            return False
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISDIR(fst.st_mode):
+                return False
+            if hasattr(os, "getuid") and fst.st_uid != uid:
+                return False
+            if stat.S_IMODE(fst.st_mode) != 0o700:
+                os.fchmod(fd, 0o700)
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+    elif hasattr(os, "chmod") and stat.S_IMODE(st.st_mode) != 0o700:
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            return False
+    return True
+
+
+def _ssh_control_dir() -> Path:
+    """Return a user-private 0700 directory for OpenSSH ControlMaster sockets."""
+    uid = getattr(os, "getuid", lambda: 0)()
+    tmp_base = Path(tempfile.gettempdir())
+    # Keep total socket path comfortably under macOS's 104-byte Unix domain socket sun_path limit
+    # (OpenSSH also appends a ~17-byte temporary suffix when creating ControlMaster sockets).
+    candidate = tmp_base / f"pf-ssh-{uid}"
+    if len(str(candidate / ("0" * 12 + ".sock"))) >= 86 and Path("/tmp").is_dir():
+        tmp_base = Path("/tmp")
+        candidate = tmp_base / f"pf-ssh-{uid}"
+    with _SSH_CONTROL_DIR_LOCK:
+        try:
+            os.mkdir(candidate, 0o700)
+        except OSError:
+            pass
+        if _verify_private_dir(candidate, uid):
+            return candidate
+        cache_key = (str(tmp_base), uid)
+        cached = _SSH_CONTROL_FALLBACK_DIRS.get(cache_key)
+        if cached is not None and _verify_private_dir(cached, uid):
+            return cached
+        fallback_base = tmp_base
+        if (
+            len(str(fallback_base / f"pf-ssh-{uid}-xxxxxxxx" / ("0" * 12 + ".sock"))) >= 100
+            and Path("/tmp").is_dir()
+        ):
+            fallback_base = Path("/tmp")
+        fallback = Path(tempfile.mkdtemp(prefix=f"pf-ssh-{uid}-", dir=str(fallback_base)))
+        _SSH_CONTROL_FALLBACK_DIRS[cache_key] = fallback
+        return fallback
 
 
 def load_runner_config() -> RunnerConfig:
@@ -157,11 +236,11 @@ class LeanRunner:
         self.mode = self.config.effective_mode
 
     def _ssh_control_path(self) -> str:
-        """Return a short (<104 byte) deterministic OpenSSH ControlMaster socket path for ``ssh_target``."""
+        """Return a short (<100 byte) OpenSSH ControlMaster socket path inside a 0700 per-UID directory."""
         key = f"{self.config.ssh_target}|{' '.join(self.config.ssh_extra_args)}"
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-        sock_dir = "/tmp" if Path("/tmp").is_dir() else tempfile.gettempdir()
-        return f"{sock_dir}/pf-ssh-{digest}.sock"
+        sock_dir = _ssh_control_dir()
+        return str(sock_dir / f"{digest}.sock")
 
     def _base_cmd(self, script: str, args: list[str]) -> list[str]:
         if self.mode == "wsl":
@@ -686,7 +765,7 @@ printf 'lean=%s\nlake=%s\nbwrap=%s\nbwrap_ok=%s\nbwrap_err=%s\nrg=%s\nnanoda=%s\
         t0 = time.monotonic()
         clamped_timeout = max(1.0, min(float(timeout or 30.0), 120.0))
         ws_root = self.config.workspaces_root.rstrip("/")
-        # Expand leading ~/ inside bash so it works cleanly in WSL and Linux/macOS.
+        # Expand leading ~/ inside bash so it works cleanly in local Linux/macOS, WSL, and SSH.
         script = r"""
 set -u
 ws_root="$1"

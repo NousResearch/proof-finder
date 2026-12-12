@@ -9,7 +9,7 @@ Use this workflow when driving or participating in a Lean 4 proof discovery proj
 
 ## Ground Rules
 
-- **Use ONLY `proof-finder` tools (`lean_search`, `lean_check`, `lean_goal`, `math_python`, `proof_*`) for all Lean 4, Mathlib, and numerical/symbolic experimentation.** Do NOT invoke `lean`, `lake`, `wsl`, `bwrap`, `rg`, or `python -c` via `terminal`, do NOT call `execute_code`, do NOT write temporary `.lean` probe files on disk, and do NOT load unrelated Lean or Windows/WSL interop skills.
+- **Use ONLY `proof-finder` tools (`lean_search`, `lean_check`, `lean_goal`, `math_python`, `proof_*`) for all Lean 4, Mathlib, and numerical/symbolic experimentation.** Do NOT invoke `lean`, `lake`, `wsl`, `ssh`, `bwrap`, `rg`, or `python -c` via `terminal`, do NOT call `execute_code`, do NOT write temporary `.lean` probe files on disk, and do NOT load unrelated Lean or Windows/WSL interop skills.
 - Use `math_python(code=...)` for fast sandboxed numerical conjectures, counterexample searches, symbolic algebra, linear algebra, or SMT checks (`sympy`, `numpy`, `mpmath`, `z3` when installed, else Python stdlib; read-only networkless `bwrap` sandbox).
 - Never edit `Challenge.lean`, `comparator.json`, `lakefile.toml`, or `lake-manifest.json`.
 - A proof is **not** accepted just because `lean_check` shows zero errors: `sorry_count` must be `0`, `proof_submit_lemma` must pass `lake build` and `#print axioms` with standard axioms only (`propext`, `Quot.sound`, `Classical.choice`), and the root theorem is **verified** only when `proof_verify` (`lake comparator`) returns `status: "accepted"` and `exit_code: 0`.
@@ -29,7 +29,7 @@ When a user starts from plain English (e.g. via **Draft in chat** on `/proofs`) 
 
 ## Worker Loop (Single Lemma)
 
-1. **Read state first.** Call `proof_status(project_id=...)`. Read the target lemma's statement, existing code, and every prior attempt's `strategy` and `lesson`. To inspect one lemma's full source or any module file (`Challenge.lean`, `src/Main.lean`, `src/Lemmas/Foo.lean`), call `proof_status(project_id=..., lemma='<name>')` or `proof_status(project_id=..., file='src/Lemmas/Foo.lean')` — never read raw host/WSL paths with `read_file`.
+1. **Read state first.** Call `proof_status(project_id=...)`. Read the target lemma's statement, existing code, and every prior attempt's `strategy` and `lesson`. To inspect one lemma's full source or any module file (`Challenge.lean`, `src/Main.lean`, `src/Lemmas/Foo.lean`), call `proof_status(project_id=..., lemma='<name>')` or `proof_status(project_id=..., file='src/Lemmas/Foo.lean')` — never read raw host/WSL/SSH paths with `read_file`.
 2. **Find Mathlib lemmas before guessing names.** Call `lean_search(project_id=..., query=...)` to get exact declaration signatures and targeted `import Mathlib....` lines. Targeted imports elaborate much faster than `import Mathlib`.
 3. **Iterate in the warm LSP.**
    - Call `lean_check(project_id=..., rel_path=..., code=...)` to elaborate your draft in ~0.2-2s with Mathlib already loaded.

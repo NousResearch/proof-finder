@@ -5,7 +5,7 @@ plugin settings.
 
 ## 1. Install Lean 4 and system tools
 
-Inside Linux, macOS, or your Windows WSL distribution:
+Inside Linux, macOS, your Windows WSL distribution, or your remote SSH host:
 
 1. Install [`elan`](https://github.com/leanprover/elan#installation) (Lean 4 toolchain manager).
 2. On Debian / Ubuntu / WSL, install search, sandboxing, and optional PDF rendering packages:
@@ -109,7 +109,7 @@ plugins:
 
 You can keep Hermes, OptMem, and the SQLite proof ledger local on a laptop (such as a 16 GB Mac without `bwrap`) while executing Lean 4, Mathlib builds, `math_python`, and `lake comparator` on a remote Linux workstation or cloud VM over SSH.
 
-OpenSSH `ControlMaster` multiplexing is enabled automatically (`ssh_control_persist: 600`) so parallel workers, warm LSP sessions, and `lake build` calls share a single connection.
+OpenSSH `ControlMaster` multiplexing is enabled automatically (`ssh_control_persist: 600`) so parallel workers, warm LSP sessions, and `lake build` calls share a single connection. Control sockets are stored inside a user-private `0700` per-UID directory (`<tmpdir>/pf-ssh-<uid>/<hash12>.sock`, kept under macOS's 104-byte Unix socket path limit, with an automatic private `mkdtemp` fallback if the deterministic path is unsafe).
 
 Example `~/.ssh/config` for a Google Colab high-RAM CPU runtime using `google-colab-cli`'s native `ProxyCommand`:
 
@@ -117,9 +117,10 @@ Example `~/.ssh/config` for a Google Colab high-RAM CPU runtime using `google-co
 Host colab-proofs
   User root
   ProxyCommand colab ssh --proxy-mode -s proofs --high-mem
-  StrictHostKeyChecking no
-  UserKnownHostsFile /dev/null
+  StrictHostKeyChecking accept-new
 ```
+
+> **Security note on SSH host-key verification:** Use `StrictHostKeyChecking accept-new` by default so persistent SSH hosts remain protected against host-key MITM attacks. Ephemeral Google Colab VMs regenerate their SSH host key on every runtime restart; if you see a host-key mismatch after restarting a Colab runtime, either remove the stale key with `ssh-keygen -R colab-proofs` or—**only** for ephemeral Colab VMs whose host keys rotate every restart, **never** for persistent SSH hosts—add `UserKnownHostsFile /dev/null` (which disables host-key MITM protection).
 
 Then configure `proof-finder` in `config.yaml`:
 
