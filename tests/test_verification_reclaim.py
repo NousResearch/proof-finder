@@ -11,10 +11,17 @@ image problem - it signalled anything whose argv mentioned the log, caller inclu
 from __future__ import annotations
 
 import importlib
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import pytest
+
+# Ownership comes from a pid file plus `ps`; the WSL/Windows fallback runner cannot see host pids,
+# so these assertions only mean something on the runner's own POSIX host.
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="pid-file ownership probe is POSIX-only")
 
 CHALLENGE_SHA = "a" * 64
 
@@ -210,3 +217,75 @@ def test_kill_comparator_does_not_signal_unrelated_processes(pf_pkg, tmp_path):
     finally:
         proc.kill()
         proc.wait(timeout=10)
+
+
+def test_unknown_ownership_does_not_retire_a_long_run(pf_db, pf_pkg, tmp_path):
+    """A comparator can run for hours; an unreachable log must not retire a live run by age."""
+    store, lean_project, runner_mod = _modules(pf_pkg)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _project(store, pf_db, workspace)
+    unseen = tmp_path / "unreachable" / "comparator-plain-long.log"  # dir never created
+    verif = _aged_running_row(store, pf_db, str(unseen), age_s=7200)
+
+    out = lean_project.reconcile_running_verification(
+        "p1", runner=_runner(runner_mod, workspace), db_path=pf_db
+    )
+
+    assert out is not None
+    assert out["status"] == "running", out
+    assert "unknown" in (out.get("reconcile_note") or ""), out
+    assert store.get_verification(verif["id"], db_path=pf_db)["status"] == "running"
+
+
+def test_unsearchable_log_directory_is_unknown_not_dead(pf_pkg, pf_db, tmp_path):
+    """`-d` succeeds on a directory this process cannot search; that is not evidence of death."""
+    store, lean_project, runner_mod = _modules(pf_pkg)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    log_path = logs / "comparator-plain-locked.log"
+    log_path.write_text("", encoding="utf-8")
+    Path(f"{log_path}.pid").write_text("1", encoding="utf-8")
+    logs.chmod(0o000)
+    try:
+        assert lean_project._is_comparator_alive(_runner(runner_mod, tmp_path), str(log_path)) is None
+    finally:
+        logs.chmod(0o755)
+
+
+def test_unreadable_pidfile_is_unknown(pf_pkg, tmp_path):
+    _, lean_project, runner_mod = _modules(pf_pkg)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    log_path = logs / "comparator-plain-noread.log"
+    log_path.write_text("", encoding="utf-8")
+    pidfile = Path(f"{log_path}.pid")
+    pidfile.write_text("1", encoding="utf-8")
+    pidfile.chmod(0o000)
+    try:
+        assert lean_project._is_comparator_alive(_runner(runner_mod, tmp_path), str(log_path)) is None
+    finally:
+        pidfile.chmod(0o644)
+
+
+def test_vanished_workspace_with_unknown_ownership_is_reclaimed(pf_db, pf_pkg, tmp_path):
+    """The definitive signal that no verdict can ever arrive: the workspace itself is gone."""
+    store, lean_project, runner_mod = _modules(pf_pkg)
+    workspace = tmp_path / "gone"
+    workspace.mkdir()
+    _project(store, pf_db, workspace)
+    log_path = workspace / "logs" / "comparator-plain-gone.log"
+    _aged_running_row(store, pf_db, str(log_path), age_s=7200)
+    (workspace / "logs").mkdir()
+    import shutil
+
+    shutil.rmtree(workspace)
+
+    out = lean_project.reconcile_running_verification(
+        "p1", runner=_runner(runner_mod, tmp_path), db_path=pf_db
+    )
+
+    assert out is not None
+    assert out["status"] == "error", out
+    assert "no longer exists" in (out.get("output_tail") or ""), out
+    assert store.get_running_verification("p1", db_path=pf_db) is None

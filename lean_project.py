@@ -1004,20 +1004,38 @@ def _is_comparator_alive(runner: LeanRunner, log_path: str) -> Optional[bool]:
     script = r"""
 log="$1"
 pidfile="${log}.pid"
-if [ ! -d "$(dirname "$log")" ]; then
+logdir="$(dirname "$log")"
+# "Cannot examine" is not "gone": reporting DEAD for a directory this process may not search
+# would let reconciliation retire a comparator that is still running.
+if [ ! -d "$logdir" ]; then
   echo "UNKNOWN"
   exit 0
 fi
-if [ ! -f "$pidfile" ]; then
-  echo "DEAD"
+if [ ! -x "$logdir" ]; then
+  echo "UNKNOWN"
+  exit 0
+fi
+if [ ! -r "$pidfile" ]; then
+  if [ -e "$pidfile" ]; then echo "UNKNOWN"; else echo "DEAD"; fi
   exit 0
 fi
 pid="$(tr -dc '0-9' < "$pidfile" 2>/dev/null)"
-if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+if [ -z "$pid" ]; then
+  echo "UNKNOWN"
+  exit 0
+fi
+if ! kill -0 "$pid" 2>/dev/null; then
   echo "DEAD"
   exit 0
 fi
-args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+if ! args="$(ps -p "$pid" -o args= 2>/dev/null)"; then
+  echo "UNKNOWN"
+  exit 0
+fi
+if [ -z "$args" ]; then
+  echo "UNKNOWN"
+  exit 0
+fi
 case "$args" in
   *"$log"*) echo "ALIVE"; exit 0 ;;
 esac
@@ -1071,7 +1089,22 @@ kill_tree "$p" KILL
 
 
 RECONCILE_GRACE_SECONDS = 300.0
-RECONCILE_UNKNOWN_SECONDS = 1800.0
+
+
+def _workspace_missing(runner: LeanRunner, workspace: str) -> bool:
+    """True only when the workspace directory provably does not exist any more.
+
+    A probed run can outlive a reconcile call; retiring it because a path was momentarily
+    unreadable would throw away a verdict that the detached comparator still intends to write.
+    """
+    if not workspace:
+        return False
+    script = 'if [ -d "$1" ]; then echo PRESENT; else echo MISSING; fi'
+    try:
+        rc, out, _ = runner.run_bash(script, args=[workspace], timeout=10)
+    except Exception:
+        return False
+    return rc == 0 and (out or "").strip().splitlines()[-1:] == ["MISSING"]
 
 
 def _finalize_orphan(
@@ -1124,16 +1157,10 @@ def reconcile_running_verification(
 
     try:
         r = runner or LeanRunner(load_runner_config())
-    except Exception:
-        age_s = time.time() - float(running.get("started_at") or 0.0)
-        if age_s > RECONCILE_UNKNOWN_SECONDS:
-            return _finalize_orphan(
-                running,
-                project_id=project_id,
-                reason="[Verification runner unavailable; marked errored so a fresh run can start.]",
-                db_path=db_path,
-            )
-        return running
+    except Exception as exc:
+        # A broken runner configuration says nothing about the comparator's state, and the
+        # comparator may still be running for hours; every proof_verify path reports the failure.
+        return {**running, "reconcile_note": f"runner unavailable: {exc}"}
 
     exit_path = f"{log_path}.exit"
     exit_code: Optional[int] = None
@@ -1182,14 +1209,17 @@ def reconcile_running_verification(
                 log_text=log_text,
                 db_path=db_path,
             )
-        if alive is None and age_s > RECONCILE_UNKNOWN_SECONDS:
-            return _finalize_orphan(
-                running,
-                project_id=project_id,
-                reason="[Comparator ownership unknown and the workspace stayed unreachable; retry proof_verify.]",
-                log_text=log_text,
-                db_path=db_path,
-            )
+        if alive is None:
+            workspace = str((store.get_project(project_id, db_path=db_path) or {}).get("workspace_path") or "")
+            if _workspace_missing(r, workspace):
+                return _finalize_orphan(
+                    running,
+                    project_id=project_id,
+                    reason="[Comparator workspace directory no longer exists; retry proof_verify once it is recreated.]",
+                    log_text=log_text,
+                    db_path=db_path,
+                )
+            return {**running, "reconcile_note": "comparator ownership unknown; left running"}
     return running
 
 
