@@ -129,14 +129,17 @@ def _verify_private_dir(path: Path, uid: int) -> bool:
     return True
 
 
+_MAX_SSH_CONTROL_PATH_LEN = 86
+
+
 def _ssh_control_dir() -> Path:
     """Return a user-private 0700 directory for OpenSSH ControlMaster sockets."""
     uid = getattr(os, "getuid", lambda: 0)()
     tmp_base = Path(tempfile.gettempdir())
     # Keep total socket path comfortably under macOS's 104-byte Unix domain socket sun_path limit
-    # (OpenSSH also appends a ~17-byte temporary suffix when creating ControlMaster sockets).
+    # (OpenSSH appends a ~17-byte temporary suffix when creating ControlMaster sockets: 86 + 17 = 103 < 104).
     candidate = tmp_base / f"pf-ssh-{uid}"
-    if len(str(candidate / ("0" * 12 + ".sock"))) >= 86 and Path("/tmp").is_dir():
+    if len(str(candidate / ("0" * 12 + ".sock"))) >= _MAX_SSH_CONTROL_PATH_LEN and Path("/tmp").is_dir():
         tmp_base = Path("/tmp")
         candidate = tmp_base / f"pf-ssh-{uid}"
     with _SSH_CONTROL_DIR_LOCK:
@@ -152,7 +155,8 @@ def _ssh_control_dir() -> Path:
             return cached
         fallback_base = tmp_base
         if (
-            len(str(fallback_base / f"pf-ssh-{uid}-xxxxxxxx" / ("0" * 12 + ".sock"))) >= 100
+            len(str(fallback_base / f"pf-ssh-{uid}-xxxxxxxx" / ("0" * 12 + ".sock")))
+            >= _MAX_SSH_CONTROL_PATH_LEN
             and Path("/tmp").is_dir()
         ):
             fallback_base = Path("/tmp")
@@ -236,7 +240,7 @@ class LeanRunner:
         self.mode = self.config.effective_mode
 
     def _ssh_control_path(self) -> str:
-        """Return a short (<100 byte) OpenSSH ControlMaster socket path inside a 0700 per-UID directory."""
+        """Return a short (<86 byte) OpenSSH ControlMaster socket path inside a 0700 per-UID directory."""
         key = f"{self.config.ssh_target}|{' '.join(self.config.ssh_extra_args)}"
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
         sock_dir = _ssh_control_dir()

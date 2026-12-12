@@ -183,7 +183,7 @@ def test_ssh_spawn_detached_bash_uses_nohup_and_returns_remote_pid(pf_pkg):
 
 
 def test_ssh_control_socket_dir_per_uid_0700_and_fallback(monkeypatch, pf_pkg):
-    """ControlMaster sockets live in a 0700 per-UID dir (<100 bytes) with symlink/owner fallback."""
+    """ControlMaster sockets live in a 0700 per-UID dir (<86 bytes) with symlink/owner fallback."""
     import shutil
     import tempfile
     from pathlib import Path
@@ -193,6 +193,7 @@ def test_ssh_control_socket_dir_per_uid_0700_and_fallback(monkeypatch, pf_pkg):
 
     # 1. Normal deterministic per-UID 0700 directory under a short temp dir.
     short_root = Path(tempfile.mkdtemp(prefix="pf-t-", dir="/tmp" if Path("/tmp").is_dir() else None))
+    created_fallbacks: list[Path] = []
     try:
         monkeypatch.setattr(tempfile, "gettempdir", lambda: str(short_root))
         runner_mod._SSH_CONTROL_FALLBACK_DIRS.clear()
@@ -200,7 +201,7 @@ def test_ssh_control_socket_dir_per_uid_0700_and_fallback(monkeypatch, pf_pkg):
             runner_mod.RunnerConfig(mode="ssh", ssh_target="colab-very-long-hostname.example.internal")
         )
         sock_path = Path(r._ssh_control_path())
-        assert len(str(sock_path)) < 100
+        assert len(str(sock_path)) < 86
         assert sock_path.name.endswith(".sock")
         assert len(sock_path.stem) == 12
         sock_dir = sock_path.parent
@@ -219,10 +220,11 @@ def test_ssh_control_socket_dir_per_uid_0700_and_fallback(monkeypatch, pf_pkg):
         sock_dir.symlink_to(decoy)
         fb_sock1 = Path(r._ssh_control_path())
         fb_sock2 = Path(r._ssh_control_path())
+        created_fallbacks.append(fb_sock1.parent)
         assert fb_sock1 == fb_sock2
         assert fb_sock1.parent != sock_dir
         assert fb_sock1.parent != decoy
-        assert len(str(fb_sock1)) < 100
+        assert len(str(fb_sock1)) < 86
         fb_st = os.lstat(fb_sock1.parent)
         assert stat.S_ISDIR(fb_st.st_mode)
         assert stat.S_IMODE(fb_st.st_mode) == 0o700
@@ -253,11 +255,31 @@ def test_ssh_control_socket_dir_per_uid_0700_and_fallback(monkeypatch, pf_pkg):
                 fb_owner = Path(r._ssh_control_path())
             finally:
                 monkeypatch.setattr(os, "lstat", real_lstat)
+            created_fallbacks.append(fb_owner.parent)
             assert fb_owner.parent != sock_dir
-            assert len(str(fb_owner)) < 100
+            assert len(str(fb_owner)) < 86
             assert stat.S_IMODE(real_lstat(fb_owner.parent).st_mode) == 0o700
+
+        # 4. macOS-style ~50-char TMPDIR where primary candidate fits (<86) but mkdtemp fallback
+        #    would exceed 86 bytes (leaving <17 bytes for OpenSSH's ControlMaster suffix): must redirect to /tmp.
+        if Path("/tmp").is_dir():
+            pad = max(1, 52 - len(str(short_root)) - 1)
+            med_root = short_root / ("a" * pad)
+            med_root.mkdir(parents=True, exist_ok=True)
+            med_candidate = med_root / f"pf-ssh-{uid}"
+            assert len(str(med_candidate / ("0" * 12 + ".sock"))) < 86
+            assert len(str(med_root / f"pf-ssh-{uid}-xxxxxxxx" / ("0" * 12 + ".sock"))) >= 86
+            med_candidate.symlink_to(decoy)
+            monkeypatch.setattr(tempfile, "gettempdir", lambda: str(med_root))
+            runner_mod._SSH_CONTROL_FALLBACK_DIRS.clear()
+            fb_long = Path(r._ssh_control_path())
+            created_fallbacks.append(fb_long.parent)
+            assert fb_long.parent.parent == Path("/tmp")
+            assert len(str(fb_long)) < 86
     finally:
         runner_mod._SSH_CONTROL_FALLBACK_DIRS.clear()
+        for fb in created_fallbacks:
+            shutil.rmtree(fb, ignore_errors=True)
         shutil.rmtree(short_root, ignore_errors=True)
 
 
