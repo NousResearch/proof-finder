@@ -37,6 +37,14 @@ Overview of the four-phase discovery pipeline, verification gates, and isolation
 - **Detached multi-kernel comparator:** `proof_verify` launches `lake comparator` (plain:
   `nanoda` + default Lean kernel; `--paranoid`: adds `leanchecker-paranoid`, `lean4lean`,
   `con-leche`, `con-ron`) as a detached process with PID/exit sentinels and duplicate-run guards.
+  When an operator configures a custom `comparator_command` override, every run is durably
+  recorded in SQLite with `custom_comparator: true` and surfaced as unsandboxed across API/tool
+  responses, Desktop UI, and Phase C paper briefs.
+- **Dependency trust boundary (`extra_requires`):** Lake dependencies execute build code during
+  `lake update`/`lake build`. All `extra_requires` entries enforce strict identifier, absolute
+  no-traversal path, and `https://`-only git URL validation, and LLM calls to
+  `proof_create_project` are restricted to operator-allowlisted entries in `settings.extra_requires`
+  unless the operator explicitly opts in via `allow_tool_extra_requires: true`.
 
 ## Sandboxing and blind mode
 

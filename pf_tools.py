@@ -21,6 +21,7 @@ from .lean_project import (
     start_comparator,
     submit_disproof,
     submit_lemma,
+    validate_tool_extra_requires,
 )
 from .runner import LeanRunner, load_runner_config
 from .search import search_declarations
@@ -126,6 +127,9 @@ def _handle_propose_challenge(args: dict[str, Any], **kwargs: Any) -> str:
 
 def _handle_create_project(args: dict[str, Any], **kwargs: Any) -> str:
     try:
+        raw_extra = args.get("extra_requires")
+        cfg = load_runner_config()
+        checked_extra = validate_tool_extra_requires(raw_extra, cfg) if raw_extra is not None else None
         detail = init_project(
             project_id=str(args["project_id"]),
             title=str(args.get("title") or args["project_id"]),
@@ -134,7 +138,9 @@ def _handle_create_project(args: dict[str, Any], **kwargs: Any) -> str:
             theorem_names=args.get("theorem_names"),
             initial_solution=args.get("initial_solution"),
             verify_challenge=bool(args.get("verify_challenge", True)),
-            extra_requires=args.get("extra_requires"),
+            extra_requires=checked_extra,
+            extra_requires_from_tool=True,
+            runner=LeanRunner(cfg),
         )
         return _ok({"created": True, "project": detail})
     except Exception as exc:
@@ -652,7 +658,7 @@ def _handle_verify(args: dict[str, Any], **kwargs: Any) -> str:
             v = store.get_verification(int(vid))
             if not v or v["project_id"] != pid:
                 return _err(f"Verification {vid} not found for project {pid!r}.")
-            return _ok({"verification": v})
+            return _ok({"verification": v, "custom_comparator": bool(v.get("custom_comparator"))})
         res = start_comparator(
             project_id=pid,
             mode=str(args.get("mode") or "plain").strip().lower(),
@@ -727,7 +733,12 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                     },
                     "extra_requires": {
                         "type": "array",
-                        "description": "Optional additional Lake [[require]] dependencies ({name, path} or {name, git, rev?}) appended to lakefile.toml.",
+                        "description": (
+                            "Optional additional Lake [[require]] dependencies ({name, path} with an absolute path "
+                            "and no '..' segments, or {name, git, rev?} with an https:// URL). By default, only "
+                            "entries matching operator-configured settings.extra_requires are accepted unless the "
+                            "operator enables allow_tool_extra_requires: true."
+                        ),
                         "items": {
                             "type": "object",
                             "properties": {

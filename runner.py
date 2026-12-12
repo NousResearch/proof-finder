@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import platform
 import shlex
@@ -17,6 +18,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DEFAULT_LEAN_TOOLCHAIN = "leanprover/lean4:v4.35.0"
@@ -62,6 +65,7 @@ class RunnerConfig:
     lean_num_threads: int = 0
     lake_build_args: tuple[str, ...] = ()
     extra_requires: tuple[dict[str, str], ...] = ()
+    allow_tool_extra_requires: bool = False
     comparator_command: str = ""
 
     @property
@@ -72,13 +76,35 @@ class RunnerConfig:
         return "wsl" if platform.system().lower() == "windows" else "local"
 
 
+def _parse_bool(raw: Any, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if not s:
+        return default
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    logger.warning("Ignoring unrecognized boolean setting value %r; using default %s.", raw, default)
+    return default
+
+
 def _parse_arg_tuple(raw: Any) -> tuple[str, ...]:
     if raw is None:
         return ()
     if isinstance(raw, (list, tuple)):
         return tuple(str(x).strip() for x in raw if str(x).strip())
     text = str(raw).strip()
-    return tuple(shlex.split(text)) if text else ()
+    if not text:
+        return ()
+    try:
+        return tuple(shlex.split(text))
+    except ValueError as exc:
+        logger.warning("Ignoring malformed lake_build_args %r: %s", text, exc)
+        return ()
 
 
 def _parse_extra_requires(raw: Any) -> tuple[dict[str, str], ...]:
@@ -88,17 +114,22 @@ def _parse_extra_requires(raw: Any) -> tuple[dict[str, str], ...]:
     if isinstance(raw, str):
         try:
             items = json.loads(raw)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            logger.warning("Ignoring malformed extra_requires JSON: %s", exc)
             return ()
     if not isinstance(items, (list, tuple)):
+        logger.warning("Ignoring non-list extra_requires setting (got %s).", type(items).__name__)
         return ()
     parsed: list[dict[str, str]] = []
     for entry in items:
         if not isinstance(entry, dict):
+            logger.warning("Ignoring non-dict entry in extra_requires setting (got %s).", type(entry).__name__)
             continue
         clean = {str(k).strip(): str(v).strip() for k, v in entry.items() if v is not None and str(v).strip()}
         if clean.get("name") and (clean.get("path") or clean.get("git")):
             parsed.append(clean)
+        else:
+            logger.warning("Ignoring incomplete entry in extra_requires setting: %r", entry)
     return tuple(parsed)
 
 
@@ -142,6 +173,11 @@ def load_runner_config() -> RunnerConfig:
         raw_extra_reqs = settings.get("extra_requires")
     extra_requires = _parse_extra_requires(raw_extra_reqs)
 
+    raw_allow_tool_reqs = os.environ.get("PROOF_FINDER_ALLOW_TOOL_EXTRA_REQUIRES")
+    if raw_allow_tool_reqs is None:
+        raw_allow_tool_reqs = settings.get("allow_tool_extra_requires")
+    allow_tool_extra_requires = _parse_bool(raw_allow_tool_reqs, default=False)
+
     comparator_command = str(
         os.environ.get("PROOF_FINDER_COMPARATOR_COMMAND")
         or settings.get("comparator_command")
@@ -171,6 +207,7 @@ def load_runner_config() -> RunnerConfig:
         lean_num_threads=lean_num_threads,
         lake_build_args=lake_build_args,
         extra_requires=extra_requires,
+        allow_tool_extra_requires=allow_tool_extra_requires,
         comparator_command=comparator_command,
     )
 

@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS verifications (
     kernels_json TEXT NOT NULL DEFAULT '[]',
     output_tail TEXT NOT NULL DEFAULT '',
     log_path TEXT NOT NULL DEFAULT '',
+    custom_comparator INTEGER NOT NULL DEFAULT 0,
     started_at REAL NOT NULL,
     finished_at REAL
 );
@@ -294,6 +295,9 @@ def _open_connection(db_path: Optional[Path] = None) -> tuple[sqlite3.Connection
             pr_cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_runs)").fetchall()}
             if "companion_project_ids_json" not in pr_cols:
                 conn.execute("ALTER TABLE paper_runs ADD COLUMN companion_project_ids_json TEXT NOT NULL DEFAULT '[]'")
+            verif_cols = {r[1] for r in conn.execute("PRAGMA table_info(verifications)").fetchall()}
+            if "custom_comparator" not in verif_cols:
+                conn.execute("ALTER TABLE verifications ADD COLUMN custom_comparator INTEGER NOT NULL DEFAULT 0")
             conn.commit()
             _INITIALIZED_PATHS.add(key)
     return conn, key
@@ -393,6 +397,7 @@ def _row_to_verification(row: sqlite3.Row) -> dict[str, Any]:
         "kernels": _parse_json_list(row["kernels_json"]),
         "output_tail": row["output_tail"],
         "log_path": row["log_path"],
+        "custom_comparator": bool(row["custom_comparator"]) if "custom_comparator" in row.keys() else False,
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
     }
@@ -832,6 +837,7 @@ def create_verification(
     challenge_sha256: str,
     solution_sha256: str,
     log_path: str,
+    custom_comparator: bool = False,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     if mode not in VALID_VERIFICATION_MODES:
@@ -842,10 +848,10 @@ def create_verification(
             """
             INSERT INTO verifications (
                 project_id, mode, status, challenge_sha256, solution_sha256,
-                log_path, started_at
-            ) VALUES (?, ?, 'running', ?, ?, ?, ?)
+                log_path, custom_comparator, started_at
+            ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?)
             """,
-            (project_id, mode, challenge_sha256, solution_sha256, log_path, now),
+            (project_id, mode, challenge_sha256, solution_sha256, log_path, 1 if custom_comparator else 0, now),
         )
         vid = cur.lastrowid
         row = conn.execute("SELECT * FROM verifications WHERE id = ?", (vid,)).fetchone()
