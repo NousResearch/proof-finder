@@ -28,6 +28,21 @@ def test_math_python_ignores_host_pythonpath(tmp_path, monkeypatch, pf_pkg):
     (shadow / "pf_host_shadow.py").write_text("VALUE = 'leaked'\n", encoding="utf-8")
     monkeypatch.setenv("PYTHONPATH", str(shadow))
 
+    # The contract under test is the sanitised environment, not namespace isolation: shim bwrap so
+    # the generated script reaches its exec path on hosts (CI runners included) that deny namespaces.
+    fake_bin = tmp_path / "bin"
+    _write_fake_bwrap(
+        fake_bin,
+        'while [ "$#" -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    --) shift; exec "$@" ;;\n'
+        '    --setenv) export "$2=$3"; shift 3 ;;\n'
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\nexit 2",
+    )
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
     runner = runner_mod.LeanRunner(runner_mod.RunnerConfig(workspaces_root=str(tmp_path / "ws")))
     code = (
         "import os\n"
@@ -42,6 +57,7 @@ def test_math_python_ignores_host_pythonpath(tmp_path, monkeypatch, pf_pkg):
 
     result = runner.run_math_python(code, timeout=30)
 
+    assert result["sandbox"] == "bwrap", result
     assert result["ok"] is True, result
     assert "pythonpath=None" in result["stdout"]
     assert "shadow=blocked" in result["stdout"]
