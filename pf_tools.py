@@ -704,7 +704,7 @@ def _handle_verify(args: dict[str, Any], **kwargs: Any) -> str:
         return _err(str(exc))
 
 
-def _handle_export_mathlib(args: dict[str, Any]) -> str:
+def _handle_export_mathlib(args: dict[str, Any], **kwargs: Any) -> str:
     try:
         out_dir = str(args.get("out_dir") or "").strip()
         if not out_dir:
