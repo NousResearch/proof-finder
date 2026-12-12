@@ -16,6 +16,7 @@ Lean 4 proofs, six-kernel verification receipts, and companion papers produced w
 | Linux | `local` | Native Lean 4, `bwrap` sandboxing, and `lake comparator` |
 | macOS | `local` | Native Lean 4; `math_python` falls back to isolated temp subprocess when `bwrap` is absent |
 | Windows | `wsl` | Bridges Lean 4, `lake`, `bwrap`, and `math_python` through WSL (`wsl_distro`, default `Ubuntu`) |
+| Remote Linux / Colab | `ssh` | Runs Lean 4, `lake`, `bwrap`, and `lake comparator` over OpenSSH (`ssh_target`, with ControlMaster multiplexing) |
 
 ## Requirements
 

@@ -5,7 +5,7 @@ plugin settings.
 
 ## 1. Install Lean 4 and system tools
 
-Inside Linux, macOS, or your Windows WSL distribution:
+Inside Linux, macOS, your Windows WSL distribution, or your remote SSH host:
 
 1. Install [`elan`](https://github.com/leanprover/elan#installation) (Lean 4 toolchain manager).
 2. On Debian / Ubuntu / WSL, install search, sandboxing, and optional PDF rendering packages:
@@ -75,8 +75,11 @@ Configure under `plugins.entries.proof-finder.settings` (environment variables o
 
 | Setting | Env override | Default | Description |
 | --- | --- | --- | --- |
-| `runner_mode` | `PROOF_FINDER_RUNNER_MODE` | `"auto"` | `"auto"` (`wsl` on Windows, `local` on Linux/macOS), `"local"`, or `"wsl"` |
+| `runner_mode` | `PROOF_FINDER_RUNNER_MODE` | `"auto"` | `"auto"` (`wsl` on Windows, `local` on Linux/macOS), `"local"`, `"wsl"`, or `"ssh"` |
 | `wsl_distro` | `PROOF_FINDER_WSL_DISTRO` | `"Ubuntu"` | WSL distribution name on Windows; set `""` to use the default WSL distribution |
+| `ssh_target` | `PROOF_FINDER_SSH_TARGET` | `""` | SSH host alias (`~/.ssh/config`) or `user@host` when `runner_mode: ssh` |
+| `ssh_control_persist` | `PROOF_FINDER_SSH_CONTROL_PERSIST` | `600` | OpenSSH `ControlPersist` seconds for multiplexing parallel workers over one socket (`0` disables ControlMaster) |
+| `ssh_extra_args` | `PROOF_FINDER_SSH_EXTRA_ARGS` | `""` | Optional extra `ssh` flags when `runner_mode: ssh` (e.g. `"-i ~/.ssh/id_ed25519"`) |
 | `workspaces_root` | `PROOF_FINDER_WORKSPACES_ROOT` | `"~/proof-finder-workspaces"` | Directory inside the runner holding `_base` and per-project workspaces |
 | `mathlib_template_dir` | `PROOF_FINDER_MATHLIB_TEMPLATE` | `""` | Optional existing prebuilt Mathlib template directory |
 | `lean_toolchain` | `PROOF_FINDER_LEAN_TOOLCHAIN` | `"leanprover/lean4:v4.35.0"` | Lean 4 toolchain used when bootstrapping `_base` |
@@ -102,7 +105,38 @@ plugins:
         paper_author_affiliation: "Your Lab"
 ```
 
-## 5. Ledger and board storage
+## 5. Remote Linux & Google Colab (`runner_mode: ssh`)
+
+You can keep Hermes, OptMem, and the SQLite proof ledger local on a laptop (such as a 16 GB Mac without `bwrap`) while executing Lean 4, Mathlib builds, `math_python`, and `lake comparator` on a remote Linux workstation or cloud VM over SSH.
+
+OpenSSH `ControlMaster` multiplexing is enabled automatically (`ssh_control_persist: 600`) so parallel workers, warm LSP sessions, and `lake build` calls share a single connection. Control sockets are stored inside a user-private `0700` per-UID directory (`<tmpdir>/pf-ssh-<uid>/<hash12>.sock`, kept under macOS's 104-byte Unix socket path limit, with an automatic private `mkdtemp` fallback if the deterministic path is unsafe).
+
+Example `~/.ssh/config` for a Google Colab high-RAM CPU runtime using `google-colab-cli`'s native `ProxyCommand`:
+
+```sshconfig
+Host colab-proofs
+  User root
+  ProxyCommand colab ssh --proxy-mode -s proofs --high-mem
+  StrictHostKeyChecking accept-new
+```
+
+> **Security note on SSH host-key verification:** Use `StrictHostKeyChecking accept-new` by default so persistent SSH hosts remain protected against host-key MITM attacks. Ephemeral Google Colab VMs regenerate their SSH host key on every runtime restart; if you see a host-key mismatch after restarting a Colab runtime, either remove the stale key with `ssh-keygen -R colab-proofs` or—**only** for ephemeral Colab VMs whose host keys rotate every restart, **never** for persistent SSH hosts—add `UserKnownHostsFile /dev/null` (which disables host-key MITM protection).
+
+Then configure `proof-finder` in `config.yaml`:
+
+```yaml
+plugins:
+  entries:
+    proof-finder:
+      settings:
+        runner_mode: ssh
+        ssh_target: colab-proofs
+        workspaces_root: /content/proof-finder-workspaces
+```
+
+Note: on Google Colab, always point `workspaces_root` at fast local ephemeral SSD (`/content/...`), never at a Google Drive FUSE mount (`/content/drive/...`). Sync git commits or compressed Mathlib caches to Drive separately.
+
+## 6. Ledger and board storage
 
 - Proof ledger SQLite database: `<hermes home>/plugin-data/proof-finder/data.db`
 - Campaign Kanban board: `<hermes home>/kanban/boards/proof-finder/kanban.db`

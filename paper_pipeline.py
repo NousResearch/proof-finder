@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import threading
 import time
 from pathlib import Path
@@ -293,6 +294,23 @@ def _wsl_hint_block(ws: str, paper_dir: str, runner: LeanRunner) -> str:
             "check metadata with `pdfinfo paper.pdf`, and render page PNGs with:\n"
             f"`mkdir -p {paper_dir}/pages && rm -f {paper_dir}/pages/*.png && pdftoppm -png -r 140 {paper_dir}/paper.pdf {paper_dir}/pages/page`.\n"
             "For `vision_analyze` on Windows, copy the rendered PNGs into a folder under `$TMPDIR` (converted with `wslpath`) "
+            "and inspect key pages directly."
+        )
+    if runner.mode == "ssh":
+        target = (runner.config.ssh_target or "").strip()
+        extra_args = " ".join(shlex.quote(a) for a in runner.config.ssh_extra_args)
+        extra_part = f" {extra_args}" if extra_args else ""
+        q_target = shlex.quote(target) if target else ""
+        q_paper_dir = shlex.quote(paper_dir)
+        remote_cmd = shlex.quote(f"cd {q_paper_dir} && ...")
+        return (
+            f"The Lean workspace lives on remote SSH host `{target}` at `{ws}` (paper dir `{paper_dir}`).\n"
+            f"Run shell commands on the remote host via:\n"
+            f"`ssh -T{extra_part} -- {q_target} {remote_cmd}`\n"
+            "Compile LaTeX with `tectonic paper.tex` (fallback `\"$HOME/.local/bin/tectonic\"` or `pdflatex`), "
+            "check metadata with `pdfinfo paper.pdf`, and render page PNGs with:\n"
+            f"`mkdir -p {q_paper_dir}/pages && rm -f {q_paper_dir}/pages/*.png && pdftoppm -png -r 140 {q_paper_dir}/paper.pdf {q_paper_dir}/pages/page`.\n"
+            "For `vision_analyze`, copy rendered PNGs into a local directory under `$TMPDIR` with `scp` "
             "and inspect key pages directly."
         )
     return (
@@ -1108,7 +1126,7 @@ def read_paper_pdf_bytes(
     runner: Optional[LeanRunner] = None,
     db_path: Optional[Path] = None,
 ) -> bytes:
-    """Read compiled ``<workspace>/paper/paper.pdf`` bytes cleanly across local or WSL runner."""
+    """Read compiled ``<workspace>/paper/paper.pdf`` bytes cleanly across local, WSL, or SSH runner."""
     proj = store.get_project(project_id, db_path=db_path)
     if not proj:
         raise KeyError(f"Project {project_id!r} not found.")

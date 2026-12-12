@@ -250,7 +250,13 @@ for pkg_dir in "$tpl"/.lake/packages/*; do
     *) continue ;;
   esac
   if [ ! -e "$ws/.lake/packages/$base" ]; then
-    cp -al "$pkg_dir" "$ws/.lake/packages/$base"
+    cp -al "$pkg_dir" "$ws/.lake/packages/$base" 2>/dev/null || {
+      rm -rf "$ws/.lake/packages/$base"
+      cp -cR "$pkg_dir" "$ws/.lake/packages/$base" 2>/dev/null || {
+        rm -rf "$ws/.lake/packages/$base"
+        cp -a "$pkg_dir" "$ws/.lake/packages/$base"
+      }
+    }
   fi
 done
 """

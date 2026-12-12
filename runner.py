@@ -1,4 +1,4 @@
-"""Command and file bridge for Lean 4 / Lake execution (native Linux/macOS or Windows WSL).
+"""Command and file bridge for Lean 4 / Lake execution (native Linux/macOS, Windows WSL, or remote SSH).
 
 All dynamic arguments pass as argv or stdin, never interpolated into shell strings.
 """
@@ -6,15 +6,24 @@ All dynamic arguments pass as argv or stdin, never interpolated into shell strin
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import platform
+import shlex
 import shutil
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+_SSH_CONTROL_DIR_LOCK = threading.Lock()
+_SSH_CONTROL_FALLBACK_DIRS: dict[tuple[str, int], Path] = {}
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DEFAULT_LEAN_TOOLCHAIN = "leanprover/lean4:v4.35.0"
@@ -50,8 +59,11 @@ def get_setup_state() -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class RunnerConfig:
-    mode: str = "auto"  # "auto" | "local" | "wsl"
+    mode: str = "auto"  # "auto" | "local" | "wsl" | "ssh"
     wsl_distro: str = "Ubuntu"
+    ssh_target: str = ""
+    ssh_control_persist: int = 600
+    ssh_extra_args: tuple[str, ...] = ()
     workspaces_root: str = "~/proof-finder-workspaces"
     mathlib_template_dir: str = ""
     lean_toolchain: str = _DEFAULT_LEAN_TOOLCHAIN
@@ -61,9 +73,96 @@ class RunnerConfig:
     @property
     def effective_mode(self) -> str:
         m = (self.mode or "auto").strip().lower()
-        if m in ("local", "wsl"):
+        if m in ("local", "wsl", "ssh"):
             return m
         return "wsl" if platform.system().lower() == "windows" else "local"
+
+
+def _parse_extra_args(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(x).strip() for x in raw if str(x).strip())
+    text = str(raw).strip()
+    if not text:
+        return ()
+    try:
+        return tuple(shlex.split(text))
+    except ValueError as exc:
+        logger.warning("Ignoring malformed ssh_extra_args %r: %s", text, exc)
+        return ()
+
+
+def _verify_private_dir(path: Path, uid: int) -> bool:
+    """Return True iff ``path`` is a non-symlink directory owned by ``uid`` with 0700 perms."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if hasattr(os, "getuid") and st.st_uid != uid:
+        return False
+    if hasattr(os, "O_NOFOLLOW") and hasattr(os, "fchmod"):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            return False
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISDIR(fst.st_mode):
+                return False
+            if hasattr(os, "getuid") and fst.st_uid != uid:
+                return False
+            if stat.S_IMODE(fst.st_mode) != 0o700:
+                os.fchmod(fd, 0o700)
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+    elif hasattr(os, "chmod") and stat.S_IMODE(st.st_mode) != 0o700:
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            return False
+    return True
+
+
+_MAX_SSH_CONTROL_PATH_LEN = 86
+
+
+def _ssh_control_dir() -> Path:
+    """Return a user-private 0700 directory for OpenSSH ControlMaster sockets."""
+    uid = getattr(os, "getuid", lambda: 0)()
+    tmp_base = Path(tempfile.gettempdir())
+    # Keep total socket path comfortably under macOS's 104-byte Unix domain socket sun_path limit
+    # (OpenSSH appends a ~17-byte temporary suffix when creating ControlMaster sockets: 86 + 17 = 103 < 104).
+    candidate = tmp_base / f"pf-ssh-{uid}"
+    if len(str(candidate / ("0" * 12 + ".sock"))) >= _MAX_SSH_CONTROL_PATH_LEN and Path("/tmp").is_dir():
+        tmp_base = Path("/tmp")
+        candidate = tmp_base / f"pf-ssh-{uid}"
+    with _SSH_CONTROL_DIR_LOCK:
+        try:
+            os.mkdir(candidate, 0o700)
+        except OSError:
+            pass
+        if _verify_private_dir(candidate, uid):
+            return candidate
+        cache_key = (str(tmp_base), uid)
+        cached = _SSH_CONTROL_FALLBACK_DIRS.get(cache_key)
+        if cached is not None and _verify_private_dir(cached, uid):
+            return cached
+        fallback_base = tmp_base
+        if (
+            len(str(fallback_base / f"pf-ssh-{uid}-xxxxxxxx" / ("0" * 12 + ".sock")))
+            >= _MAX_SSH_CONTROL_PATH_LEN
+            and Path("/tmp").is_dir()
+        ):
+            fallback_base = Path("/tmp")
+        fallback = Path(tempfile.mkdtemp(prefix=f"pf-ssh-{uid}-", dir=str(fallback_base)))
+        _SSH_CONTROL_FALLBACK_DIRS[cache_key] = fallback
+        return fallback
 
 
 def load_runner_config() -> RunnerConfig:
@@ -88,9 +187,31 @@ def load_runner_config() -> RunnerConfig:
     else:
         wsl_distro = "Ubuntu"
 
+    ssh_target = str(
+        os.environ.get("PROOF_FINDER_SSH_TARGET")
+        or settings.get("ssh_target")
+        or ""
+    ).strip()
+
+    raw_persist = os.environ.get("PROOF_FINDER_SSH_CONTROL_PERSIST")
+    if raw_persist is None:
+        raw_persist = settings.get("ssh_control_persist")
+    try:
+        ssh_control_persist = max(0, int(raw_persist)) if raw_persist is not None and str(raw_persist).strip() else 600
+    except (TypeError, ValueError):
+        ssh_control_persist = 600
+
+    raw_ssh_extra = os.environ.get("PROOF_FINDER_SSH_EXTRA_ARGS")
+    if raw_ssh_extra is None:
+        raw_ssh_extra = settings.get("ssh_extra_args")
+    ssh_extra_args = _parse_extra_args(raw_ssh_extra)
+
     return RunnerConfig(
         mode=str(os.environ.get("PROOF_FINDER_RUNNER_MODE") or settings.get("runner_mode") or "auto"),
         wsl_distro=wsl_distro,
+        ssh_target=ssh_target,
+        ssh_control_persist=ssh_control_persist,
+        ssh_extra_args=ssh_extra_args,
         workspaces_root=str(
             os.environ.get("PROOF_FINDER_WORKSPACES_ROOT")
             or settings.get("workspaces_root")
@@ -118,6 +239,13 @@ class LeanRunner:
         self.config = config or load_runner_config()
         self.mode = self.config.effective_mode
 
+    def _ssh_control_path(self) -> str:
+        """Return a short (<86 byte) OpenSSH ControlMaster socket path inside a 0700 per-UID directory."""
+        key = f"{self.config.ssh_target}|{' '.join(self.config.ssh_extra_args)}"
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+        sock_dir = _ssh_control_dir()
+        return str(sock_dir / f"{digest}.sock")
+
     def _base_cmd(self, script: str, args: list[str]) -> list[str]:
         if self.mode == "wsl":
             cmd = ["wsl.exe"]
@@ -125,6 +253,39 @@ class LeanRunner:
                 cmd.extend(["-d", self.config.wsl_distro])
             cmd.extend(["--exec", "bash", "-c", script, "_"])
             return cmd + args
+        if self.mode == "ssh":
+            target = (self.config.ssh_target or "").strip()
+            if not target:
+                raise ValueError(
+                    "runner_mode='ssh' requires ssh_target (set plugins.entries.proof-finder.settings.ssh_target "
+                    "or PROOF_FINDER_SSH_TARGET to an SSH host alias or user@host)."
+                )
+            cmd = [
+                "ssh",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=3",
+            ]
+            if self.config.ssh_control_persist > 0 and platform.system().lower() != "windows":
+                cmd.extend(
+                    [
+                        "-o",
+                        "ControlMaster=auto",
+                        "-o",
+                        f"ControlPath={self._ssh_control_path()}",
+                        "-o",
+                        f"ControlPersist={self.config.ssh_control_persist}",
+                    ]
+                )
+            if self.config.ssh_extra_args:
+                cmd.extend(self.config.ssh_extra_args)
+            remote_parts = ["bash", "-c", shlex.quote(script), "_"] + [shlex.quote(a) for a in args]
+            cmd.extend(["--", target, " ".join(remote_parts)])
+            return cmd
         return ["bash", "-c", script, "_"] + args
 
     def run_bash(
@@ -167,13 +328,27 @@ class LeanRunner:
         args: Optional[list[str]] = None,
         cwd: Optional[str] = None,
     ) -> int:
-        """Spawn a detached background bash process that survives parent CLI exit (Windows+WSL & POSIX)."""
+        """Spawn a detached background bash process that survives parent CLI exit (Windows+WSL, SSH & POSIX)."""
         preamble = 'export PATH="$HOME/.elan/bin:$PATH"\n'
         if cwd:
             preamble += 'cd "$1" || exit 127\nshift\n'
             full_args = [cwd] + list(args or [])
         else:
             full_args = list(args or [])
+        if self.mode == "ssh":
+            detached_wrapper = (
+                'if command -v setsid >/dev/null 2>&1; then\n'
+                '  nohup setsid bash -c "$1" _ "${@:2}" </dev/null >/dev/null 2>&1 &\n'
+                'else\n'
+                '  nohup bash -c "$1" _ "${@:2}" </dev/null >/dev/null 2>&1 &\n'
+                'fi\n'
+                'echo "$!"\n'
+            )
+            rc, out, err = self.run_bash(detached_wrapper, args=[preamble + script] + full_args, timeout=30)
+            if rc != 0:
+                raise RuntimeError(f"SSH detached launch failed (rc={rc}): {(err or out).strip()}")
+            last = (out.strip().splitlines() or ["0"])[-1].strip()
+            return int(last) if last.isdigit() else 0
         cmd = self._base_cmd(preamble + script, full_args)
         env = dict(os.environ)
         if self.mode == "wsl":
@@ -263,7 +438,14 @@ class LeanRunner:
     def file_sha256(self, path: str) -> str:
         if self.mode == "local":
             return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-        rc, out, err = self.run_bash('sha256sum "$1" | awk \'{print $1}\'', args=[path], timeout=30)
+        script = (
+            'if command -v sha256sum >/dev/null 2>&1; then\n'
+            '  sha256sum "$1" | awk \'{print $1}\'\n'
+            'else\n'
+            '  shasum -a 256 "$1" | awk \'{print $1}\'\n'
+            'fi\n'
+        )
+        rc, out, err = self.run_bash(script, args=[path], timeout=30)
         if rc != 0 or len(out.strip()) != 64:
             raise FileNotFoundError(f"Could not hash {path}: {err.strip()}")
         return out.strip()
@@ -348,7 +530,13 @@ print(mathlib_rev)
 PY
 for pkg in $allow_list; do
   if [ -d "$seed/.lake/packages/$pkg" ] && [ ! -e "$base/.lake/packages/$pkg" ]; then
-    cp -al "$seed/.lake/packages/$pkg" "$base/.lake/packages/$pkg"
+    cp -al "$seed/.lake/packages/$pkg" "$base/.lake/packages/$pkg" 2>/dev/null || {
+      rm -rf "$base/.lake/packages/$pkg"
+      cp -cR "$seed/.lake/packages/$pkg" "$base/.lake/packages/$pkg" 2>/dev/null || {
+        rm -rf "$base/.lake/packages/$pkg"
+        cp -a "$seed/.lake/packages/$pkg" "$base/.lake/packages/$pkg"
+      }
+    }
   fi
 done
 """
@@ -459,9 +647,31 @@ done
                 "template_ready": False,
                 "runner_mode": self.mode,
                 "wsl_distro": self.config.wsl_distro,
+                "ssh_target": "",
                 "setup": setup,
                 "error": "wsl.exe not found on PATH",
             }
+        if self.mode == "ssh":
+            if not (self.config.ssh_target or "").strip():
+                return {
+                    "ready": False,
+                    "template_ready": False,
+                    "runner_mode": self.mode,
+                    "wsl_distro": "",
+                    "ssh_target": "",
+                    "setup": setup,
+                    "error": "runner_mode='ssh' requires ssh_target to be configured.",
+                }
+            if not shutil.which("ssh"):
+                return {
+                    "ready": False,
+                    "template_ready": False,
+                    "runner_mode": self.mode,
+                    "wsl_distro": "",
+                    "ssh_target": self.config.ssh_target,
+                    "setup": setup,
+                    "error": "ssh client not found on PATH",
+                }
         script = r"""
 lean_v="$(lean --version 2>/dev/null | head -1 || true)"
 lake_v="$(lake --version 2>/dev/null | head -1 || true)"
@@ -488,7 +698,8 @@ printf 'lean=%s\nlake=%s\nbwrap=%s\nbwrap_ok=%s\nbwrap_err=%s\nrg=%s\nnanoda=%s\
                 "ready": False,
                 "template_ready": False,
                 "runner_mode": self.mode,
-                "wsl_distro": self.config.wsl_distro,
+                "wsl_distro": self.config.wsl_distro if self.mode == "wsl" else "",
+                "ssh_target": self.config.ssh_target if self.mode == "ssh" else "",
                 "setup": setup,
                 "error": str(exc),
             }
@@ -532,6 +743,7 @@ printf 'lean=%s\nlake=%s\nbwrap=%s\nbwrap_ok=%s\nbwrap_err=%s\nrg=%s\nnanoda=%s\
             "template_ready": template_ready,
             "runner_mode": self.mode,
             "wsl_distro": self.config.wsl_distro if self.mode == "wsl" else "",
+            "ssh_target": self.config.ssh_target if self.mode == "ssh" else "",
             "lean_version": lean_ver,
             "lake_version": info.get("lake", ""),
             "bwrap": bwrap_usable,
@@ -557,7 +769,7 @@ printf 'lean=%s\nlake=%s\nbwrap=%s\nbwrap_ok=%s\nbwrap_err=%s\nrg=%s\nnanoda=%s\
         t0 = time.monotonic()
         clamped_timeout = max(1.0, min(float(timeout or 30.0), 120.0))
         ws_root = self.config.workspaces_root.rstrip("/")
-        # Expand leading ~/ inside bash so it works cleanly in WSL and Linux/macOS.
+        # Expand leading ~/ inside bash so it works cleanly in local Linux/macOS, WSL, and SSH.
         script = r"""
 set -u
 ws_root="$1"

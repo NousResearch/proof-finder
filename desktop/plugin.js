@@ -4525,7 +4525,7 @@ function ProofsPage({ rest, launchChat, storage }) {
               env
                 ? env.ready
                   ? jsx(Tip, {
-                      label: `${env.runner_mode === 'wsl' ? `WSL (${env.wsl_distro})` : 'Local'} · ${env.lean_version} ready`,
+                      label: `${env.runner_mode === 'wsl' ? `WSL (${env.wsl_distro})` : env.runner_mode === 'ssh' ? (env.ssh_target ? `SSH: ${env.ssh_target}` : 'SSH') : 'Local'} · ${env.lean_version} ready`,
                       children: jsx('span', {
                         className: 'inline-flex items-center',
                         children: jsx(ColorDot, { tone: 'good', size: 8 })
