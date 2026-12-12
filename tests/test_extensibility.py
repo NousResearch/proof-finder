@@ -161,3 +161,63 @@ def test_comparator_command_override_hook_and_default_gate(pf_db, tmp_path: Path
     assert "[custom_comparator]" in captured_custom["script"]
     assert captured_custom["args"][1] == "paranoid"
     assert captured_custom["args"][3] == 'my-wrapper --mode "$1"'
+
+
+def test_init_project_runs_lake_update_for_extra_requires(pf_db, tmp_path: Path, pf_pkg):
+    """init_project registers extra_requires in lake-manifest.json via `lake update <names>`."""
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    lp = importlib.import_module(f"{pf_pkg}.lean_project")
+    store = importlib.import_module(f"{pf_pkg}.store")
+    store.reset_schema_cache()
+
+    calls: list[tuple[str, list[str], str | None]] = []
+
+    class _FakeRunner(runner_mod.LeanRunner):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.written: dict[str, str] = {}
+
+        def expand_path(self, path: str) -> str:
+            return path
+
+        def detect_mathlib_template(self) -> str:
+            return str(tmp_path / "tpl")
+
+        def run_bash(self, script, *, args=None, cwd=None, timeout=120):
+            calls.append((script, list(args or []), cwd))
+            if "lake-manifest.json" in script:
+                return 0, "deadbeef1234\n", ""
+            return 0, "", ""
+
+        def write_text(self, path: str, content: str) -> None:
+            self.written[path] = content
+            p = Path(path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+
+        def file_sha256(self, path: str) -> str:
+            return "a" * 64
+
+    cfg = runner_mod.RunnerConfig(
+        mode="local",
+        workspaces_root=str(tmp_path / "ws"),
+        mathlib_template_dir=str(tmp_path / "tpl"),
+    )
+    fake = _FakeRunner(cfg)
+
+    detail = lp.init_project(
+        project_id="ext-update",
+        title="Extra Requires Update Test",
+        description="",
+        challenge_code="import Mathlib\ntheorem t : True := by sorry\n",
+        extra_requires=[{"name": "projective", "path": "/content/projective"}],
+        verify_challenge=False,
+        runner=fake,
+        db_path=pf_db,
+    )
+    assert detail["id"] == "ext-update"
+    update_calls = [(script, args, cwd) for script, args, cwd in calls if 'lake update "$@"' in script]
+    assert len(update_calls) == 1
+    assert update_calls[0][1] == ["projective"]
+    assert update_calls[0][2] == str(tmp_path / "ws" / "ext-update")
+

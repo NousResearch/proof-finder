@@ -340,6 +340,29 @@ done
     r.write_text(f"{workspace}/src/Main.lean", solution_code.rstrip() + "\n")
     r.write_text(f"{workspace}/comparator.json", comparator_cfg)
 
+    extra_names = [
+        entry["name"].strip()
+        for entry in merged_requires
+        if entry.get("name") and entry["name"].strip().lower() != "mathlib"
+    ]
+    if extra_names:
+        with _workspace_build_lock(workspace):
+            rc_upd, out_upd, err_upd = r.run_bash(
+                'lake update "$@"',
+                args=extra_names,
+                cwd=workspace,
+                timeout=max(r.config.default_timeout_seconds, 300),
+            )
+        if rc_upd != 0:
+            try:
+                r.run_bash('rm -rf -- "$1"', args=[workspace], timeout=30)
+            except Exception:
+                pass
+            diag = (out_upd + "\n" + err_upd).strip()[-2500:]
+            raise RuntimeError(
+                f"Failed to register extra_requires ({', '.join(extra_names)}) in lake-manifest.json:\n{diag}"
+            )
+
     if verify_challenge:
         with _workspace_build_lock(workspace):
             rc_chk, out_chk, err_chk = _run_locked_lake_build(
