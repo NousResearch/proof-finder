@@ -3530,7 +3530,7 @@ function CampaignControlStrip({ project, selectedLemma, modelOverride, rest, onR
   })
 }
 
-function PaperPanel({ project, onRefresh }) {
+function PaperPanel({ project, onRefresh, rest }) {
   const [subTab, setSubTab] = useState('report')
   const [notes, setNotes] = useState('')
   const [maxRevs, setMaxRevs] = useState(2)
@@ -4857,6 +4857,7 @@ function ProofsPage({ rest, launchChat, storage }) {
                       activeTab === 'paper'
                         ? jsx(PaperPanel, {
                             project,
+                            rest,
                             onRefresh: () => queryClient.invalidateQueries({ queryKey: ['proof-finder', 'project', project.id] })
                           })
                         : null,
