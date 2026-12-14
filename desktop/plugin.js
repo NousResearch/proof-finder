@@ -3535,20 +3535,33 @@ function PaperPanel({ project, onRefresh, rest }) {
   const [notes, setNotes] = useState('')
   const [maxRevs, setMaxRevs] = useState(2)
   const run = project?.paper_run || null
-  const isActive = run && ['authoring', 'refereeing', 'revising'].includes(run.status)
+  const isActive = Boolean(run && ['authoring', 'refereeing', 'revising'].includes(run.status))
+  // Identity of the run as the server last reported it. Any change here means the
+  // pipeline moved, so the artifacts snapshot is stale even if polling had stopped.
+  const runKey = run ? `${run.id}:${run.status}:${run.revision_round}:${run.updated_at || ''}` : ''
+  const artifactsKey = ['proof-finder', 'paper-artifacts', project.id]
 
   const artifactsQ = useQuery({
-    queryKey: ['proof-finder', 'paper-artifacts', project.id],
+    queryKey: artifactsKey,
     queryFn: () => rest(`/projects/${encodeURIComponent(project.id)}/paper/artifacts`, { timeoutMs: 20_000 }),
-    refetchInterval: isActive ? 6000 : false,
+    // Keep polling when idle too: this GET is what advances the pipeline server-side,
+    // and the final paper.tex/paper.pdf only exist after the run leaves the active states.
+    refetchInterval: isActive ? 5000 : 20_000,
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always',
-    staleTime: 3000
+    refetchOnMount: 'always',
+    staleTime: 2000
   })
 
   const artifacts = artifactsQ.data || null
+
+  useEffect(() => {
+    if (!runKey) return
+    queryClient.invalidateQueries({ queryKey: artifactsKey })
+  }, [runKey, project.id])
+
   const invalidateAll = () => {
-    queryClient.invalidateQueries({ queryKey: ['proof-finder', 'paper-artifacts', project.id] })
+    queryClient.invalidateQueries({ queryKey: artifactsKey })
     queryClient.invalidateQueries({ queryKey: ['proof-finder', 'project', project.id] })
     if (onRefresh) onRefresh()
   }
@@ -3617,9 +3630,17 @@ function PaperPanel({ project, onRefresh, rest }) {
   }
 
   const meta = statusMeta(run?.status)
-  const pdfUrl = `/api/plugins/proof-finder/projects/${encodeURIComponent(project.id)}/paper/pdf`
+  const pdfVersion = run ? `${run.revision_round || 0}-${run.updated_at || run.id || ''}` : '0'
+  const pdfUrl = `/api/plugins/proof-finder/projects/${encodeURIComponent(project.id)}/paper/pdf?v=${encodeURIComponent(pdfVersion)}`
   const blocking = run?.status === 'refereeing' ? [] : (artifacts?.referee_verdict?.blocking_issues || [])
-  const canContinue = run && ['needs_review', 'error', 'paused'].includes(run.status)
+  const canContinue = Boolean(run && ['needs_review', 'error', 'paused'].includes(run.status))
+  const continueLabel = !run
+    ? 'Continue'
+    : run.status === 'needs_review'
+      ? 'Continue (+1 rev)'
+      : run.status === 'paused'
+        ? 'Resume paper'
+        : 'Retry step'
 
   return jsxs('div', {
     className: 'flex flex-col gap-3 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary)/30 p-3 text-xs',
@@ -3676,9 +3697,7 @@ function PaperPanel({ project, onRefresh, rest }) {
                             variant: 'secondary',
                             disabled: continueMut.isPending,
                             onClick: () => continueMut.mutate(),
-                            children: continueMut.isPending
-                              ? 'Resuming…'
-                              : (run.status === 'needs_review' ? 'Continue (+1 rev)' : 'Retry step')
+                            children: continueMut.isPending ? 'Resuming…' : continueLabel
                           })
                         : null,
                       artifacts?.has_tex
@@ -3776,10 +3795,28 @@ function PaperPanel({ project, onRefresh, rest }) {
               })
             ]
           })
-        : jsx(EmptyState, {
-            title: 'No paper artifacts yet',
-            description: 'Click Write paper on a verified proof to run the cross-model Author ⇄ Adversarial Referee ⇄ Revise LaTeX pipeline.'
-          })
+        : artifactsQ.isLoading
+          ? jsxs('div', {
+              className: 'flex items-center gap-2 rounded border border-(--ui-stroke-secondary)/60 bg-(--ui-bg-primary) px-2.5 py-2 text-[0.72rem] text-(--ui-text-secondary)',
+              children: [jsx(GlyphSpinner, {}), jsx('span', { children: 'Loading paper artifacts…' })]
+            })
+          : artifactsQ.isError
+            ? jsxs('div', {
+                className: 'flex flex-wrap items-center justify-between gap-2 rounded border border-(--ui-danger)/40 bg-(--ui-danger)/10 px-2.5 py-2 text-[0.72rem] text-(--ui-text-primary)',
+                children: [
+                  jsx('span', { children: `Could not load paper artifacts: ${artifactsQ.error?.message || 'unknown error'}` }),
+                  jsx(Button, {
+                    size: 'xs',
+                    variant: 'outline',
+                    onClick: () => artifactsQ.refetch(),
+                    children: 'Retry'
+                  })
+                ]
+              })
+            : jsx(EmptyState, {
+                title: 'No paper artifacts yet',
+                description: 'Click Write paper on a verified proof to run the cross-model Author ⇄ Adversarial Referee ⇄ Revise LaTeX pipeline.'
+              })
     ]
   })
 }
