@@ -5,6 +5,9 @@
  *  - verifies register(ctx) registers all 5 areas + event listeners cleanly
  *  - verifies layoutProofDag produces non-overlapping layered coordinates
  *  - verifies every useQuery call configures live polling with refetchIntervalInBackground: true
+ *  - renders PaperPanel: every request goes through ctx.rest, idle runs do not poll, run changes
+ *    refetch once (never on mount), and the PDF shows from a blob: URL instead of a bare /api link
+ *    (Save PDF only on WebKit browsers, whose PDF viewer the Webapp's inherited CSP blocks)
  */
 
 import assert from 'node:assert/strict'
@@ -76,7 +79,20 @@ const stubSdkNames = [
 ]
 
 const stubEvents = []
+// Hooks delegate to a swappable runtime so section 8 can render components across re-renders.
+const defaultHooks = {
+  useEffect: () => {},
+  useMemo: fn => fn(),
+  useRef: v => ({ current: v }),
+  useState: v => [v, () => {}],
+  useQuery: () => null,
+  useMutation: () => null,
+  invalidate: () => {}
+}
+let hooks = defaultHooks
 const sdkStub = Object.fromEntries(stubSdkNames.map(k => [k, () => null]))
+sdkStub.useQuery = opts => hooks.useQuery(opts)
+sdkStub.useMutation = opts => hooks.useMutation(opts)
 sdkStub.ModelMenuCloseContext = { Provider: () => null }
 sdkStub.reasoningEffortLabel = e => e
 sdkStub.ROUTES_AREA = 'routes'
@@ -85,7 +101,7 @@ sdkStub.PALETTE_AREA = 'palette'
 sdkStub.STATUSBAR_AREAS = { left: 'statusBar.left', right: 'statusBar.right' }
 sdkStub.TRANSCRIPT_DIRECTIVE_AREA = 'transcript.directive'
 sdkStub.cn = (...xs) => xs.filter(Boolean).join(' ')
-sdkStub.queryClient = { invalidateQueries: () => {} }
+sdkStub.queryClient = { invalidateQueries: q => hooks.invalidate(q) }
 sdkStub.host = {
   onEvent: (ev, fn) => { stubEvents.push({ ev, fn }) },
   navigate: () => {},
@@ -98,10 +114,25 @@ sdkStub.host = {
 }
 
 const reactStub = {
-  useEffect: () => {},
-  useMemo: fn => fn(),
-  useRef: v => ({ current: v }),
-  useState: v => [v, () => {}]
+  useEffect: (fn, deps) => hooks.useEffect(fn, deps),
+  useMemo: (fn, deps) => hooks.useMemo(fn, deps),
+  useRef: v => hooks.useRef(v),
+  useState: v => hooks.useState(v)
+}
+// Browser identity seen by the plugin; section 8 switches it to exercise the Safari fallback.
+const testNavigator = { userAgent: '' }
+// Observable object URLs: the PDF viewer must create a blob: URL and revoke it when hidden.
+const createdBlobs = []
+const revokedUrls = []
+class TestURL extends URL {
+  static createObjectURL(blob) {
+    createdBlobs.push(blob)
+    return `blob:proof-finder-test/${createdBlobs.length}`
+  }
+
+  static revokeObjectURL(url) {
+    revokedUrls.push(url)
+  }
 }
 const jsxStub = {
   jsx: (type, props) => ({ type, props }),
@@ -116,10 +147,10 @@ const transformed = src
   .replace(/export\s+function\s+layoutProofDagRadial/g, 'function layoutProofDagRadial')
   .replace(/export\s+function\s+layoutProofDag/g, 'function layoutProofDag')
   .replace(/export\s+default\s+/g, 'const __default = ')
-  + '\n__out.default = __default; __out.layoutProofDag = layoutProofDag; __out.layoutProofDagRadial = layoutProofDagRadial; __out.wrapLemmaName = wrapLemmaName;\n'
+  + '\n__out.default = __default; __out.layoutProofDag = layoutProofDag; __out.layoutProofDagRadial = layoutProofDagRadial; __out.wrapLemmaName = wrapLemmaName; __out.PaperPanel = PaperPanel; __out.pdfInlineUnsupported = pdfInlineUnsupported;\n'
 
 const __out = {}
-vm.runInNewContext(transformed, { __sdk: sdkStub, __react: reactStub, __jsx: jsxStub, __out, console, Math, Map, Set, Array, Number, String, Object, Boolean, Date, encodeURIComponent })
+vm.runInNewContext(transformed, { __sdk: sdkStub, __react: reactStub, __jsx: jsxStub, __out, console, Math, Map, Set, Array, Number, String, Object, Boolean, Date, encodeURIComponent, URL: TestURL, Blob, atob, navigator: testNavigator })
 
 const plugin = __out.default
 assert.equal(plugin.id, 'proof-finder')
@@ -219,6 +250,211 @@ for (let i = 0; i < rad.nodes.length; i += 1) {
     assert.ok(dist >= a.r + b.r - 0.5, `radial nodes overlap: ${a.lemma.id} and ${b.lemma.id} (dist=${dist.toFixed(1)})`)
   }
 }
+
+// 8. PaperPanel, rendered through a minimal hook runtime (state, refs and effects persist across
+//    renders; effects re-run only when their deps change, after the previous cleanup).
+function createHookRuntime() {
+  const slots = []
+  let cursor = 0
+  let effects = []
+  const rt = {
+    queries: [],
+    mutations: [],
+    invalidations: [],
+    artifacts: null,
+    useState: init => {
+      const k = cursor++
+      if (!(k in slots)) slots[k] = { value: typeof init === 'function' ? init() : init }
+      const slot = slots[k]
+      return [slot.value, next => { slot.value = typeof next === 'function' ? next(slot.value) : next }]
+    },
+    useRef: init => {
+      const k = cursor++
+      if (!(k in slots)) slots[k] = { current: init }
+      return slots[k]
+    },
+    useMemo: fn => fn(),
+    useEffect: (fn, deps) => {
+      const k = cursor++
+      const prev = slots[k]
+      const same = prev && deps && prev.deps && deps.length === prev.deps.length &&
+        deps.every((d, j) => Object.is(d, prev.deps[j]))
+      if (same) return
+      effects.push(() => {
+        if (prev && typeof prev.cleanup === 'function') prev.cleanup()
+        slots[k] = { deps, cleanup: fn() }
+      })
+    },
+    useQuery: opts => {
+      rt.queries.push(opts)
+      return { data: rt.artifacts, isLoading: false, isError: false, error: null, refetch: () => {} }
+    },
+    useMutation: opts => {
+      rt.mutations.push(opts)
+      return { mutate: () => {}, isPending: false }
+    },
+    invalidate: q => { rt.invalidations.push(q) },
+    render: props => {
+      cursor = 0
+      effects = []
+      rt.queries = []
+      rt.mutations = []
+      const tree = __out.PaperPanel(props)
+      for (const run of effects) run()
+      return tree
+    }
+  }
+  return rt
+}
+
+function findAll(node, pred, out = []) {
+  if (Array.isArray(node)) {
+    for (const child of node) findAll(child, pred, out)
+  } else if (node && typeof node === 'object') {
+    if (pred(node)) out.push(node)
+    findAll(node.props?.children, pred, out)
+  }
+  return out
+}
+const textOf = n => (typeof n.props?.children === 'string' ? n.props.children : '')
+const artifactsQueryOf = rt => rt.queries.find(q => q.queryKey[1] === 'paper-artifacts')
+const flushAsync = () => new Promise(resolve => setImmediate(resolve))
+
+const restCalls = []
+let restReply = () => ({})
+const restStub = async (p, opts) => {
+  restCalls.push(p)
+  return restReply(p, opts)
+}
+
+// 8a. Idle panel: all requests go through ctx.rest, no polling timer, no invalidation on mount.
+let rt = createHookRuntime()
+hooks = rt
+rt.render({ project: { id: 'demo', paper_run: null }, rest: restStub })
+assert.ok(artifactsQueryOf(rt), 'PaperPanel should query paper artifacts')
+assert.equal(artifactsQueryOf(rt).refetchInterval, false, 'an idle paper panel must not poll artifacts')
+await artifactsQueryOf(rt).queryFn()
+assert.equal(restCalls.at(-1), '/projects/demo/paper/artifacts')
+assert.equal(rt.mutations.length, 3, 'expected start/pause/continue mutations')
+for (const m of rt.mutations) await m.mutationFn({ startWithReferee: false })
+assert.deepEqual(restCalls.slice(-3), [
+  '/projects/demo/paper/start',
+  '/projects/demo/paper/pause',
+  '/projects/demo/paper/continue'
+])
+assert.equal(rt.invalidations.length, 0, 'mount must not invalidate (refetchOnMount already fetches)')
+
+// 8b. Active run: polls; refetches exactly once when the run moves, never on mount or project switch.
+rt = createHookRuntime()
+hooks = rt
+const run1 = { id: 7, status: 'authoring', revision_round: 0, max_revisions: 2, updated_at: 100 }
+rt.render({ project: { id: 'demo', paper_run: run1 }, rest: restStub })
+assert.equal(artifactsQueryOf(rt).refetchInterval, 5000, 'an active paper run should poll artifacts')
+assert.equal(rt.invalidations.length, 0, 'mount with an existing run must not invalidate')
+rt.render({ project: { id: 'demo', paper_run: { ...run1 } }, rest: restStub })
+assert.equal(rt.invalidations.length, 0, 'an unchanged run must not invalidate')
+rt.render({ project: { id: 'demo', paper_run: { ...run1, status: 'refereeing', updated_at: 101 } }, rest: restStub })
+assert.equal(rt.invalidations.length, 1, 'a run state change should refetch artifacts once')
+assert.deepEqual([...rt.invalidations[0].queryKey], ['proof-finder', 'paper-artifacts', 'demo'])
+rt.render({ project: { id: 'other', paper_run: { ...run1, id: 9, updated_at: 5 } }, rest: restStub })
+assert.equal(rt.invalidations.length, 1, 'a project switch must not invalidate (the new query key fetches)')
+
+// 8c. PDF: no bare /api link; View PDF reads /paper/pdf/data via rest into a blob: URL, Save
+//     downloads that URL, Hide revokes it, and a non-PDF payload shows an error, not a frame.
+rt = createHookRuntime()
+hooks = rt
+rt.artifacts = { has_pdf: true, pdf_bytes: 2048, has_tex: true, paper_tex: 'x' }
+const pdfProps = {
+  project: { id: 'demo', paper_run: { id: 7, status: 'approved', revision_round: 1, max_revisions: 2, updated_at: 200 } },
+  rest: restStub
+}
+let tree = rt.render(pdfProps)
+assert.equal(
+  findAll(tree, n => n.type === 'a' && /^(\/|https?:)/.test(String(n.props?.href || ''))).length,
+  0,
+  'PaperPanel must not link API routes directly (fails on Desktop and token-auth Webapp)'
+)
+const pdfText = '%PDF-1.4 proof-finder test'
+restReply = p => (p.endsWith('/paper/pdf/data')
+  ? { filename: 'demo-paper.pdf', bytes: pdfText.length, pdf_base64: Buffer.from(pdfText, 'latin1').toString('base64') }
+  : {})
+const viewBtn = findAll(tree, n => textOf(n).startsWith('View PDF'))[0]
+assert.ok(viewBtn, 'expected a View PDF button when has_pdf')
+assert.equal(textOf(viewBtn), 'View PDF (2 KB)')
+viewBtn.props.onClick()
+rt.render(pdfProps)
+assert.equal(restCalls.at(-1), '/projects/demo/paper/pdf/data')
+await flushAsync()
+tree = rt.render(pdfProps)
+const frame = findAll(tree, n => n.type === 'iframe')[0]
+assert.ok(frame && frame.props.src.startsWith('blob:'), 'PDF should render from a blob: URL')
+assert.equal(createdBlobs.at(-1).type, 'application/pdf')
+assert.equal(createdBlobs.at(-1).size, pdfText.length)
+const saveLink = findAll(tree, n => n.type === 'a' && n.props?.download)[0]
+assert.ok(saveLink, 'expected a Save PDF download link')
+assert.equal(saveLink.props.download, 'demo-paper.pdf')
+assert.equal(saveLink.props.href, frame.props.src)
+findAll(tree, n => textOf(n) === 'Hide PDF')[0].props.onClick()
+tree = rt.render(pdfProps)
+assert.ok(revokedUrls.includes(frame.props.src), 'hiding the PDF must revoke its blob URL')
+assert.equal(findAll(tree, n => n.type === 'iframe').length, 0)
+
+restReply = p => (p.endsWith('/paper/pdf/data') ? { pdf_base64: Buffer.from('{"detail":"nope"}').toString('base64') } : {})
+findAll(tree, n => textOf(n).startsWith('View PDF'))[0].props.onClick()
+rt.render(pdfProps)
+await flushAsync()
+tree = rt.render(pdfProps)
+assert.equal(findAll(tree, n => n.type === 'iframe').length, 0, 'a non-PDF payload must not render a frame')
+assert.equal(
+  findAll(tree, n => textOf(n) === 'Could not load the PDF: The server did not return a PDF file.').length,
+  1,
+  'a non-PDF payload should show the PDF error state'
+)
+
+// 8d. WebKit browsers (Safari, every iOS browser) get Save PDF instead of a frame their PDF viewer
+//     cannot fill under the Webapp's inherited CSP; Chromium, Firefox and Electron keep the frame.
+const UA = {
+  safariMac: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15',
+  safariIpad: 'Mozilla/5.0 (iPad; CPU OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1',
+  chromeIos: 'Mozilla/5.0 (iPhone; CPU iPhone OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/140.0.0.0 Mobile/15E148 Safari/604.1',
+  chromeMac: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+  edgeWin: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0',
+  firefoxMac: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0',
+  electron: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Hermes/1.0 Chrome/140.0.0.0 Electron/40.0.0 Safari/537.36'
+}
+for (const key of ['safariMac', 'safariIpad', 'chromeIos']) {
+  assert.equal(__out.pdfInlineUnsupported(UA[key]), true, `${key} should fall back to Save PDF`)
+}
+for (const key of ['chromeMac', 'edgeWin', 'firefoxMac', 'electron']) {
+  assert.equal(__out.pdfInlineUnsupported(UA[key]), false, `${key} should keep the inline PDF frame`)
+}
+
+testNavigator.userAgent = UA.safariMac
+rt = createHookRuntime()
+hooks = rt
+rt.artifacts = { has_pdf: true, pdf_bytes: 2048, has_tex: true, paper_tex: 'x' }
+restReply = p => (p.endsWith('/paper/pdf/data')
+  ? { filename: 'demo-paper.pdf', bytes: pdfText.length, pdf_base64: Buffer.from(pdfText, 'latin1').toString('base64') }
+  : {})
+tree = rt.render(pdfProps)
+const safariBtn = findAll(tree, n => textOf(n) === 'PDF (2 KB)')[0]
+assert.ok(safariBtn, 'Safari should get a PDF button that does not promise an inline view')
+safariBtn.props.onClick()
+rt.render(pdfProps)
+assert.equal(restCalls.at(-1), '/projects/demo/paper/pdf/data')
+await flushAsync()
+tree = rt.render(pdfProps)
+assert.equal(findAll(tree, n => n.type === 'iframe').length, 0, 'Safari must not get a blank PDF frame')
+assert.equal(
+  findAll(tree, n => textOf(n).startsWith('This browser cannot show PDFs inside the Hermes webapp')).length,
+  1,
+  'Safari should explain why there is no inline view'
+)
+const safariSave = findAll(tree, n => n.type === 'a' && n.props?.download)[0]
+assert.ok(safariSave && safariSave.props.href.startsWith('blob:'), 'Safari should get a Save PDF link to the blob')
+assert.equal(safariSave.props.download, 'demo-paper.pdf')
+testNavigator.userAgent = ''
+hooks = defaultHooks
 
 console.log('desktop/plugin.js checks passed:', {
   areas: [...areas],

@@ -7,6 +7,7 @@ asynchronously and return immediately so hosted routes never hit the 60-second d
 
 from __future__ import annotations
 
+import base64
 import importlib
 import sys
 import types
@@ -553,3 +554,26 @@ def get_project_paper_pdf(project_id: str) -> Response:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/projects/{project_id}/paper/pdf/data")
+def get_project_paper_pdf_data(project_id: str) -> dict[str, Any]:
+    """The compiled PDF as base64 JSON, for the Desktop UI's ``ctx.rest`` door.
+
+    ``ctx.rest`` is the only path that reaches the gateway with auth on every client (Desktop on a
+    local or remote gateway, the Webapp with a session token or cookie login), and it speaks JSON,
+    so the panel decodes this into a ``blob:`` URL instead of linking ``/paper/pdf`` directly.
+    """
+    paper_mod = _mod("paper_pipeline")
+    try:
+        pdf_bytes = paper_mod.read_paper_pdf_bytes(project_id)
+    except (KeyError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {
+        "project_id": project_id,
+        "filename": f"{project_id}-paper.pdf",
+        "bytes": len(pdf_bytes),
+        "pdf_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+    }

@@ -1563,6 +1563,39 @@ def test_phase_c_paper_pipeline_author_referee_revise_approve(pf_db, tmp_path: P
     assert paused["status"] == "paused"
 
 
+def test_paper_pdf_data_route_serves_base64_for_rest_clients(monkeypatch):
+    """GET /paper/pdf/data hands the PDF to ctx.rest as base64 JSON (Desktop and token-auth Webapp
+    cannot follow a bare /paper/pdf link), without shadowing the binary /paper/pdf route."""
+    import base64
+
+    api = _load_api_module()
+    paper_mod = api._mod("paper_pipeline")
+    pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\n"
+    monkeypatch.setattr(paper_mod, "read_paper_pdf_bytes", lambda project_id: pdf)
+
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/proof-finder")
+    client = TestClient(app)
+
+    r = client.get("/api/plugins/proof-finder/projects/paper-demo/paper/pdf/data")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["filename"] == "paper-demo-paper.pdf"
+    assert body["bytes"] == len(pdf)
+    assert base64.b64decode(body["pdf_base64"]) == pdf
+
+    r_bin = client.get("/api/plugins/proof-finder/projects/paper-demo/paper/pdf")
+    assert r_bin.status_code == 200
+    assert r_bin.headers["content-type"] == "application/pdf"
+    assert r_bin.content == pdf
+
+    def _missing(project_id):
+        raise FileNotFoundError("Compiled PDF not found.")
+
+    monkeypatch.setattr(paper_mod, "read_paper_pdf_bytes", _missing)
+    assert client.get("/api/plugins/proof-finder/projects/paper-demo/paper/pdf/data").status_code == 404
+
+
 def test_structure_guided_disproof_track_and_kernel_bridge(pf_db, tmp_path: Path):
     """Verify dual-polarity Phase A counterexample slot and zero-trust Lean kernel disproof gate."""
     import hashlib

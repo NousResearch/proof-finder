@@ -3530,23 +3530,54 @@ function CampaignControlStrip({ project, selectedLemma, modelOverride, rest, onR
   })
 }
 
+// Decode the base64 body of GET /paper/pdf/data into a PDF Blob, refusing anything
+// that does not start with the PDF magic so a JSON error never renders as a document.
+function pdfBlobFromBase64(b64) {
+  if (typeof b64 !== 'string' || !b64) throw new Error('The server returned no PDF data.')
+  let binary
+  try {
+    binary = atob(b64)
+  } catch {
+    throw new Error('The server returned malformed PDF data.')
+  }
+  if (!binary.startsWith('%PDF-')) throw new Error('The server did not return a PDF file.')
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+  return new Blob([bytes], { type: 'application/pdf' })
+}
+
+// WebKit browsers (Safari, and every iOS browser) cannot show the inline PDF frame in the
+// Webapp: a blob: document inherits the page's CSP (object-src 'none', strict script-src,
+// frame-ancestors 'none'), and Safari's PDF viewer is plugin content that needs scripts, so
+// the frame stays blank. Chromium (including Desktop's Electron) and Firefox render PDFs
+// outside that policy. Those WebKit clients get Save PDF instead of a blank frame.
+function pdfInlineUnsupported(userAgent) {
+  const ua = String(userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent : '') ?? '')
+  if (/Electron\//.test(ua)) return false
+  return /AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg|OPR|Firefox)\//.test(ua)
+}
+
 function PaperPanel({ project, onRefresh, rest }) {
   const [subTab, setSubTab] = useState('report')
   const [notes, setNotes] = useState('')
   const [maxRevs, setMaxRevs] = useState(2)
+  const [pdfOpen, setPdfOpen] = useState(false)
+  const [pdfReload, setPdfReload] = useState(0)
+  const [pdf, setPdf] = useState({ status: 'idle', url: '', filename: '', error: '' })
   const run = project?.paper_run || null
   const isActive = Boolean(run && ['authoring', 'refereeing', 'revising'].includes(run.status))
-  // Identity of the run as the server last reported it. Any change here means the
-  // pipeline moved, so the artifacts snapshot is stale even if polling had stopped.
+  // Identity of the run as the server last reported it (`updated_at` moves on every
+  // update_paper_run), so a change here means the pipeline moved and artifacts are stale.
   const runKey = run ? `${run.id}:${run.status}:${run.revision_round}:${run.updated_at || ''}` : ''
   const artifactsKey = ['proof-finder', 'paper-artifacts', project.id]
 
   const artifactsQ = useQuery({
     queryKey: artifactsKey,
     queryFn: () => rest(`/projects/${encodeURIComponent(project.id)}/paper/artifacts`, { timeoutMs: 20_000 }),
-    // Keep polling when idle too: this GET is what advances the pipeline server-side,
-    // and the final paper.tex/paper.pdf only exist after the run leaves the active states.
-    refetchInterval: isActive ? 5000 : 20_000,
+    // Workers write paper.tex / paper.pdf only while the run is active, so poll only then.
+    // Leaving an active state changes runKey (the project detail poll reconciles the run)
+    // and emits a paper.* event; both refetch this query, so an idle run needs no timer.
+    refetchInterval: isActive ? 5000 : false,
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always',
     refetchOnMount: 'always',
@@ -3554,11 +3585,47 @@ function PaperPanel({ project, onRefresh, rest }) {
   })
 
   const artifacts = artifactsQ.data || null
+  const hasPdf = Boolean(artifacts?.has_pdf)
+  const pdfInline = !pdfInlineUnsupported()
+  const pdfVersion = `${runKey}|${artifacts?.pdf_bytes || 0}`
 
+  // Refetch when the run moves. Mount and project switches are skipped: refetchOnMount and
+  // the new query key already fetch there, and invalidating would cancel that fetch and start
+  // another (rest() cannot abort, so the server would still serve both).
+  const lastRunRef = useRef({ projectId: project.id, runKey })
   useEffect(() => {
-    if (!runKey) return
-    queryClient.invalidateQueries({ queryKey: artifactsKey })
+    const last = lastRunRef.current
+    lastRunRef.current = { projectId: project.id, runKey }
+    if (!runKey || last.projectId !== project.id || last.runKey === runKey) return
+    queryClient.invalidateQueries({ queryKey: ['proof-finder', 'paper-artifacts', project.id] })
   }, [runKey, project.id])
+
+  // The PDF comes through rest() as base64 and is shown from a blob: URL. rest() is the only
+  // door that reaches the gateway with auth on every client: a plain href resolves against
+  // Desktop's own file:// page (and Desktop denies every target=_blank), and a new Webapp tab
+  // does not carry a session-token login. Re-read when the run moves or the PDF size changes.
+  useEffect(() => {
+    if (!pdfOpen || !hasPdf) return
+    let cancelled = false
+    let objectUrl = ''
+    setPdf({ status: 'loading', url: '', filename: '', error: '' })
+    rest(`/projects/${encodeURIComponent(project.id)}/paper/pdf/data`, { timeoutMs: 60_000 })
+      .then(data => {
+        if (cancelled) return
+        if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+          throw new Error('This client cannot display PDFs (no object URL support).')
+        }
+        objectUrl = URL.createObjectURL(pdfBlobFromBase64(data?.pdf_base64))
+        setPdf({ status: 'ready', url: objectUrl, filename: data?.filename || `${project.id}-paper.pdf`, error: '' })
+      })
+      .catch(err => {
+        if (!cancelled) setPdf({ status: 'error', url: '', filename: '', error: err?.message || String(err) })
+      })
+    return () => {
+      cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [pdfOpen, hasPdf, project.id, pdfVersion, pdfReload])
 
   const invalidateAll = () => {
     queryClient.invalidateQueries({ queryKey: artifactsKey })
@@ -3630,8 +3697,7 @@ function PaperPanel({ project, onRefresh, rest }) {
   }
 
   const meta = statusMeta(run?.status)
-  const pdfVersion = run ? `${run.revision_round || 0}-${run.updated_at || run.id || ''}` : '0'
-  const pdfUrl = `/api/plugins/proof-finder/projects/${encodeURIComponent(project.id)}/paper/pdf?v=${encodeURIComponent(pdfVersion)}`
+  const pdfKb = Math.max(1, Math.round((artifacts?.pdf_bytes || 0) / 1024))
   const blocking = run?.status === 'refereeing' ? [] : (artifacts?.referee_verdict?.blocking_issues || [])
   const canContinue = Boolean(run && ['needs_review', 'error', 'paused'].includes(run.status))
   const continueLabel = !run
@@ -3664,13 +3730,13 @@ function PaperPanel({ project, onRefresh, rest }) {
           jsxs('div', {
             className: 'flex flex-wrap items-center gap-1.5',
             children: [
-              artifacts?.has_pdf
-                ? jsx('a', {
-                    href: pdfUrl,
-                    target: '_blank',
-                    rel: 'noreferrer',
-                    className: 'inline-flex h-7 items-center rounded border border-(--ui-stroke-secondary) bg-(--ui-bg-primary) px-2.5 text-xs font-medium text-(--ui-text-primary) hover:bg-(--ui-bg-tertiary)',
-                    children: `Open PDF (${Math.max(1, Math.round((artifacts.pdf_bytes || 0) / 1024))} KB)`
+              hasPdf
+                ? jsx(Button, {
+                    size: 'xs',
+                    variant: pdfOpen ? 'secondary' : 'outline',
+                    'aria-expanded': pdfOpen,
+                    onClick: () => setPdfOpen(open => !open),
+                    children: pdfOpen ? 'Hide PDF' : `${pdfInline ? 'View PDF' : 'PDF'} (${pdfKb} KB)`
                   })
                 : null,
               isActive
@@ -3721,6 +3787,57 @@ function PaperPanel({ project, onRefresh, rest }) {
           })
         ]
       }),
+
+      pdfOpen && hasPdf
+        ? jsxs('div', {
+            className: 'flex flex-col gap-1.5 rounded border border-(--ui-stroke-secondary)/60 bg-(--ui-bg-primary) p-2',
+            children: [
+              jsxs('div', {
+                className: 'flex flex-wrap items-center justify-between gap-2 text-[0.72rem] text-(--ui-text-secondary)',
+                children: [
+                  jsx('span', { className: 'truncate', children: pdf.filename || `${project.id}-paper.pdf` }),
+                  pdf.status === 'ready'
+                    ? jsx('a', {
+                        href: pdf.url,
+                        download: pdf.filename,
+                        className: 'inline-flex h-7 items-center rounded border border-(--ui-stroke-secondary) bg-(--ui-bg-primary) px-2.5 text-xs font-medium text-(--ui-text-primary) hover:bg-(--ui-bg-tertiary)',
+                        children: 'Save PDF'
+                      })
+                    : null
+                ]
+              }),
+              pdf.status === 'ready' && pdfInline
+                ? jsx('iframe', {
+                    src: pdf.url,
+                    title: `${project.id} paper PDF`,
+                    className: 'w-full rounded border-0 bg-(--ui-bg-primary)',
+                    style: { height: '70vh', minHeight: '20rem' }
+                  })
+                : pdf.status === 'ready'
+                  ? jsx('div', {
+                      className: 'rounded border border-(--ui-stroke-secondary)/60 bg-(--ui-bg-secondary)/40 px-2.5 py-2 text-[0.72rem] text-(--ui-text-secondary)',
+                      children: 'This browser cannot show PDFs inside the Hermes webapp: its security policy blocks Safari’s PDF viewer. Use Save PDF and open the file in a PDF app.'
+                    })
+                : pdf.status === 'error'
+                  ? jsxs('div', {
+                      className: 'flex flex-wrap items-center justify-between gap-2 rounded border border-(--ui-danger)/40 bg-(--ui-danger)/10 px-2.5 py-2 text-[0.72rem] text-(--ui-text-primary)',
+                      children: [
+                        jsx('span', { children: `Could not load the PDF: ${pdf.error || 'unknown error'}` }),
+                        jsx(Button, {
+                          size: 'xs',
+                          variant: 'outline',
+                          onClick: () => setPdfReload(n => n + 1),
+                          children: 'Retry'
+                        })
+                      ]
+                    })
+                  : jsxs('div', {
+                      className: 'flex items-center gap-2 px-0.5 py-1 text-[0.72rem] text-(--ui-text-secondary)',
+                      children: [jsx(GlyphSpinner, {}), jsx('span', { children: 'Loading PDF…' })]
+                    })
+            ]
+          })
+        : null,
 
       !isActive
         ? jsx(Input, {
