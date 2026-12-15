@@ -22,6 +22,7 @@ provides_tools:
   - proof_status
   - lean_check
   - lean_goal
+  - lean_attempts
   - lean_search
   - math_python
   - proof_write_manuscript

@@ -72,7 +72,7 @@ flowchart LR
 | --- | --- |
 | [Docs index](docs/README.md) | Overview of all guides |
 | [Setup and configuration](docs/setup.md) | Prerequisites, WSL setup, `math_python` venv, and all `plugin.yaml` settings |
-| [Tools and API reference](docs/reference.md) | All 15 agent tools, REST routes, and worker skill |
+| [Tools and API reference](docs/reference.md) | All 16 agent tools, REST routes, and worker skill |
 | [Architecture and security](docs/architecture.md) | Phase 0/A/B/C pipeline, blind mode, sandboxing, and verification guarantees |
 
 ## Running tests
