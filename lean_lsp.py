@@ -8,16 +8,19 @@ from __future__ import annotations
 
 import atexit
 import concurrent.futures
+import inspect
 import json
 import logging
+import os
 import re
+import signal
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from .runner import LeanRunner, load_runner_config
+from .runner import LeanRunner, load_runner_config, sandbox_shell_prelude
 
 logger = logging.getLogger(__name__)
 
@@ -255,16 +258,73 @@ class LeanLspSession:
         self._closed = False
         self._stderr_tail: list[str] = []
 
-        self._proc = self.runner.spawn_bash(
-            'export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"\n'
-            'exec lake serve -- -Dserver.reportDelayMs=0',
-            cwd=self.workspace_path,
-        )
+        self._proc = self._spawn_server()
         self._reader = threading.Thread(target=self._read_loop, name="lean-lsp-reader", daemon=True)
         self._err_reader = threading.Thread(target=self._stderr_loop, name="lean-lsp-stderr", daemon=True)
         self._reader.start()
         self._err_reader.start()
         self._initialize()
+
+    # ``lake serve`` (and every ``lean --server`` / ``lake setup-file`` it starts for a document) runs inside the same
+    # read-only OS sandbox as builds (``runner._SANDBOX_SHELL_LIB``): only a fresh scratch ``$TMPDIR`` and ``/dev/null``
+    # are writable, so ``#eval`` in a checked document cannot write the workspace, its packages, the toolchain or
+    # ``$HOME``, and cannot reach the network. On Linux (bwrap with its seccomp filter, or Landlock) ``socket(2)`` is
+    # denied too, so no host socket is reachable; macOS ``sandbox-exec`` is best effort (``mach-lookup`` stays
+    # reachable; see ``runner.py``). Imports must already be built (``lake build`` runs only through the confined
+    # build path). No backend => fail closed unless PROOF_FINDER_ALLOW_UNSANDBOXED_BUILD=1.
+    # The confined command line is built first (``pf_sandbox_argv``) and started as a plain background job, so
+    # ``pf_child`` IS the sandbox launcher (bwrap -- exec'd with its seccomp filter on fd 8, same PID -- or the Landlock
+    # subreaper supervisor) -- no intermediate subshell. The wrapper shell stays the process-group leader: on
+    # TERM/HUP/INT it forwards TERM straight to that launcher, which takes every server process down with it (bwrap:
+    # PID namespace; Landlock: the supervisor, in its own session and process group, SIGKILLs the server's process group -- which no
+    # descendant can leave -- and reaps it; it also gets TERM through PDEATHSIG if the wrapper dies), and removes the
+    # scratch directory; ``close`` additionally signals the wrapper's whole group. macOS does not reap descendants.
+    # The wrapper's only EXIT trap is ``pf_cleanup`` (set explicitly here; the TERM/HUP/INT trap only forwards and the
+    # wrapper then exits normally), so the scratch directory AND the bwrap seccomp temp file (``$PF_SECCOMP_BPF``)
+    # are removed whenever the wrapper exits normally or on a trapped signal (not if it is SIGKILLed). A planted ``$ws/.lake`` symlink is refused (exit 125) before
+    # ``.lake/.pf-build.lock`` is opened through it. Best-effort backends (macOS ``sandbox-exec``, bwrap without its
+    # seccomp filter) are used only on operator opt-in (``PROOF_FINDER_ALLOW_BEST_EFFORT_SANDBOX=1``, also implied by
+    # ``PROOF_FINDER_ALLOW_UNSANDBOXED_BUILD=1``).
+    _SERVE_SCRIPT = (
+        "pf_lean_env || exit $?\n"
+        "pf_check_lake_dir pf-serve || exit $?\n"
+        "if command -v flock >/dev/null 2>&1; then\n"
+        "  ( flock -w 300 9 || exit 75; pf_ensure_manifest && pf_ensure_lake_config ) 9>\"$ws/.lake/.pf-build.lock\" || exit $?\n"
+        "else\n"
+        "  pf_ensure_manifest || exit $?\n"
+        "  pf_ensure_lake_config || exit $?\n"
+        "fi\n"
+        'PF_RW=("$PF_SCRATCH" /dev/null)\n'
+        "PF_RO_FILES=()\n"
+        "pf_sandbox_argv lake serve -- -Dserver.reportDelayMs=0 || exit $?\n"
+        'pf_child=""\n'
+        "trap pf_cleanup EXIT\n"
+        'trap \'[ -n "$pf_child" ] && kill -TERM "$pf_child" 2>/dev/null\' TERM HUP INT\n'
+        'TMPDIR="$PF_SCRATCH" "${PF_ARGV[@]}" <&0 &\n'
+        "pf_child=$!\n"
+        "rc=0\n"
+        'while :; do wait "$pf_child"; rc=$?; kill -0 "$pf_child" 2>/dev/null || break; done\n'
+        'exit "$rc"\n'
+    )
+
+    def _spawn_server(self) -> Any:
+        script = sandbox_shell_prelude() + self._SERVE_SCRIPT
+        self._own_group = False
+        spawn = self.runner.spawn_bash
+        try:
+            params = inspect.signature(spawn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        supports_group = "new_session" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if not supports_group:
+            # Runner doubles without process-group support.
+            return spawn(script, cwd=self.workspace_path)
+        proc = spawn(script, cwd=self.workspace_path, new_session=True)
+        # The wrapper leads its own process group on POSIX hosts (``spawn_bash(new_session=True)``).
+        self._own_group = hasattr(os, "killpg") and os.name == "posix"
+        return proc
 
     @property
     def alive(self) -> bool:
@@ -1029,15 +1089,101 @@ class LeanLspSession:
             out["restore_failed"] = True
         return out
 
-    def close(self) -> None:
-        self._closed = True
+    def _signal_tree(self, sig: int) -> None:
+        """Signal the server's whole process group (wrapper, sandbox launcher, ``lake serve``, ``lean --server``)."""
+        pid = getattr(self._proc, "pid", None)
+        if getattr(self, "_own_group", False) and isinstance(pid, int) and pid > 0:
+            # The group outlives its (possibly already reaped) leader while any member, e.g. a ``lean --server``
+            # worker, is still running; ``killpg`` reaches those members too.
+            try:
+                os.killpg(pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            return
+        if self._proc.poll() is not None:
+            return
         try:
-            if self._proc.poll() is None:
-                self._proc.terminate()
-                try:
-                    self._proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    self._proc.kill()
+            self._proc.send_signal(sig) if hasattr(self._proc, "send_signal") else self._proc.terminate()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _bounded(fn: Any, timeout: float) -> bool:
+        """Run ``fn`` in a daemon thread; True if it finished (successfully or not) within ``timeout`` seconds."""
+        done = threading.Event()
+
+        def _run() -> None:
+            try:
+                fn()
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        threading.Thread(target=_run, name="lean-lsp-close", daemon=True).start()
+        return done.wait(timeout)
+
+    def close(self) -> None:
+        """Shut the server down cleanly: LSP ``shutdown``/``exit``, close stdin, then TERM and finally KILL the group.
+
+        Leaves no ``lake serve`` or ``lean --server`` child behind (they would otherwise keep the workspace's oleans
+        mapped and hold the stderr pipe open).
+        """
+        was_closed = self._closed
+        signalled = False
+        try:
+            if not was_closed and self._proc.poll() is None and self._proc.stdin is not None:
+                with self._state_lock:
+                    req_id = self._next_id
+                    self._next_id += 1
+                frames = b""
+                for payload in (
+                    {"jsonrpc": "2.0", "id": req_id, "method": "shutdown", "params": None},
+                    {"jsonrpc": "2.0", "method": "exit", "params": None},
+                ):
+                    body = json.dumps(payload).encode("utf-8")
+                    frames += f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+
+                def _write_goodbye() -> None:
+                    with self._write_lock:
+                        self._proc.stdin.write(frames)
+                        self._proc.stdin.flush()
+
+                # A wedged server with a full stdin pipe would block this write (and any writer holding
+                # ``_write_lock``) forever: bound it, and if it does not finish, signal the group first -- the
+                # server's death breaks the pipe and unblocks the writer.
+                if not self._bounded(_write_goodbye, 2.0):
+                    self._signal_tree(signal.SIGTERM)
+                    signalled = True
+        finally:
+            self._closed = True
+
+        def _close_stdin() -> None:
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
+
+        if not self._bounded(_close_stdin, 2.0) and not signalled:
+            self._signal_tree(signal.SIGTERM)
+            if not self._bounded(_close_stdin, 2.0):
+                # The daemon close thread stays blocked until the server's pipe breaks (it is never joined).
+                logger.warning("Lean LSP server for %s did not release its stdin pipe; leaving a blocked close thread",
+                               getattr(self, "workspace_path", "?"))
+        try:
+            try:
+                self._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+            # Always signal the group: the wrapper may have exited while a ``lean --server`` worker lingers.
+            self._signal_tree(signal.SIGTERM)
+            try:
+                self._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+            self._signal_tree(signal.SIGKILL)
+            try:
+                self._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
         except Exception:
             pass
 

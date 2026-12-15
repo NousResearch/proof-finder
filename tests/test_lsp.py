@@ -390,3 +390,230 @@ def test_doc_version_strictly_monotonic_across_close_reopen_cycles(pf_pkg):
         "textDocument/didClose",
         "textDocument/didOpen",
     ]
+
+
+def test_lsp_close_terminates_whole_server_process_group(tmp_path, pf_pkg):
+    """``close`` must not orphan children of the wrapper (``lake serve`` spawns ``lean --server`` workers)."""
+    import os
+    import time
+
+    import pytest
+
+    if os.name != "posix":
+        pytest.skip("process groups are POSIX-only")
+    lsp = importlib.import_module(f"{pf_pkg}.lean_lsp")
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    runner = runner_mod.LeanRunner(runner_mod.RunnerConfig(mode="local"))
+    pidfile = tmp_path / "child.pid"
+    # A wrapper that ignores stdin EOF and TERM itself, with a grandchild that also ignores TERM: only signalling
+    # the whole group (finally with KILL) ends both.
+    proc = runner.spawn_bash(
+        f"trap '' TERM\n(trap '' TERM; exec sleep 300) &\necho $! > '{pidfile}'\nwhile :; do sleep 1; done\n",
+        new_session=True,
+    )
+    deadline = time.monotonic() + 10
+    while not pidfile.exists() or not pidfile.read_text().strip():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    child = int(pidfile.read_text())
+    sess = _make_mock_session(lsp)
+    sess._proc = proc
+    sess._own_group = True
+    sess._next_id = 1
+    sess.close()
+    assert proc.poll() is not None
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError(f"grandchild {child} survived close()")
+
+
+def test_lsp_close_does_not_hang_when_server_stdin_pipe_is_full(tmp_path, pf_pkg):
+    """A wedged server that never reads stdin (pipe full) must not make ``close`` block forever in ``stdin.write``:
+    the write is bounded, the group is signalled, and the server is gone afterwards."""
+    import os
+    import threading
+    import time
+
+    import pytest
+
+    if os.name != "posix":
+        pytest.skip("process groups are POSIX-only")
+    lsp = importlib.import_module(f"{pf_pkg}.lean_lsp")
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    runner = runner_mod.LeanRunner(runner_mod.RunnerConfig(mode="local"))
+    proc2 = runner.spawn_bash("while :; do sleep 1; done\n", new_session=True)  # never reads its stdin
+    fd = proc2.stdin.fileno()
+    os.set_blocking(fd, False)
+    try:
+        while True:
+            os.write(fd, b"x" * 65536)
+    except BlockingIOError:
+        pass
+    os.set_blocking(fd, True)
+    sess = _make_mock_session(lsp)
+    sess._proc = proc2
+    sess._own_group = True
+    sess._next_id = 1
+    t = threading.Thread(target=sess.close, daemon=True)
+    t0 = time.monotonic()
+    t.start()
+    t.join(30)
+    assert not t.is_alive(), "close() blocked on a full stdin pipe"
+    assert time.monotonic() - t0 < 30
+    assert proc2.poll() is not None
+
+
+def test_lsp_spawn_checks_runner_signature_instead_of_catching_type_error(pf_pkg):
+    """A ``TypeError`` raised INSIDE a group-capable ``spawn_bash`` must propagate, not trigger a second spawn."""
+    import pytest
+
+    lsp = importlib.import_module(f"{pf_pkg}.lean_lsp")
+    calls = []
+
+    class _Runner:
+        def spawn_bash(self, script, *, args=None, cwd=None, new_session=False):
+            calls.append(new_session)
+            raise TypeError("boom from inside the runner")
+
+    sess = _make_mock_session(lsp)
+    sess.runner = _Runner()
+    with pytest.raises(TypeError, match="boom"):
+        sess._spawn_server()
+    assert calls == [True]
+
+    class _OldRunner:
+        def spawn_bash(self, script, *, args=None, cwd=None):
+            calls.append("old")
+            return "proc"
+
+    sess.runner = _OldRunner()
+    assert sess._spawn_server() == "proc" and sess._own_group is False
+    assert calls == [True, "old"]
+
+
+def test_lsp_serve_wrapper_starts_sandbox_launcher_directly(tmp_path, monkeypatch, pf_pkg):
+    """The serve wrapper's background job IS the sandbox launcher (no intermediate subshell), so its TERM trap reaches
+    the server directly; TERM to the wrapper alone (no group signal) ends the server."""
+    import os
+    import stat
+    import time
+
+    import pytest
+
+    if os.name != "posix":
+        pytest.skip("POSIX-only")
+    lsp = importlib.import_module(f"{pf_pkg}.lean_lsp")
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+
+    def exe(path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    sysroot = tmp_path / "sysroot"
+    info = tmp_path / "lake-info"
+    exe(sysroot / "bin" / "lean", "exit 0")
+    exe(sysroot / "bin" / "lake", f'echo "$$ $PPID" > "{info}"\nexec sleep 300')
+    fake_bin = tmp_path / "bin"
+    exe(fake_bin / "bwrap", "exit 1")
+    exe(fake_bin / "python3", "exit 1")
+    exe(fake_bin / "uname", "echo Linux")
+    exe(fake_bin / "lean", f'echo "{sysroot}"')
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    monkeypatch.setenv("PROOF_FINDER_ALLOW_UNSANDBOXED_BUILD", "1")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    runner = runner_mod.LeanRunner(runner_mod.RunnerConfig(mode="local"))
+    script = runner_mod.sandbox_shell_prelude() + lsp.LeanLspSession._SERVE_SCRIPT
+    proc = runner.spawn_bash(script, cwd=str(ws), new_session=True)
+    try:
+        deadline = time.monotonic() + 20
+        while not (info.exists() and info.read_text().strip()):
+            assert time.monotonic() < deadline and proc.poll() is None, proc.stderr.read() if proc.poll() is not None else ""
+            time.sleep(0.05)
+        server_pid, server_ppid = map(int, info.read_text().split())
+        assert server_ppid == proc.pid, "an intermediate subshell sits between the wrapper and the launched server"
+        os.kill(proc.pid, 15)  # the wrapper only, not the group
+        proc.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.kill(server_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("server survived TERM to the wrapper")
+    finally:
+        try:
+            os.killpg(proc.pid, 9)
+        except OSError:
+            pass
+
+
+def test_lsp_serve_wrapper_removes_seccomp_filter_and_scratch_on_exit(tmp_path, monkeypatch, pf_pkg):
+    """Review r9 nit: the serve wrapper's EXIT path runs ``pf_cleanup``, so the bwrap seccomp temp file
+    (``$PF_SECCOMP_BPF``) and the scratch directory never outlive an LSP session, whether the server exits on its own
+    or the wrapper is terminated."""
+    import os
+    import shutil
+    import stat
+    import time
+
+    import pytest
+
+    if os.name != "posix" or not shutil.which("python3", path="/usr/bin:/bin"):
+        pytest.skip("POSIX with python3 only")
+    lsp = importlib.import_module(f"{pf_pkg}.lean_lsp")
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+
+    def exe(path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    sysroot = tmp_path / "sysroot"
+    exe(sysroot / "bin" / "lean", "exit 0")
+    exe(sysroot / "bin" / "lake", 'case "$PF_TEST_MODE" in sleep) exec sleep 300 ;; esac\nexit 0')
+    fake_bin = tmp_path / "bin"
+    # A bwrap that accepts ``--seccomp 8`` (reads the filter) and then runs the command.
+    exe(fake_bin / "bwrap", 'case " $* " in *" --seccomp 8 "*) cat <&8 >/dev/null ;; esac\n'
+        'while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done\nshift\nexec "$@"')
+    exe(fake_bin / "lean", f'echo "{sysroot}"')
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("TMPDIR", str(tmpdir))
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    monkeypatch.delenv("PROOF_FINDER_ALLOW_UNSANDBOXED_BUILD", raising=False)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "lake-manifest.json").write_text("{}", encoding="utf-8")
+    runner = runner_mod.LeanRunner(runner_mod.RunnerConfig(mode="local"))
+    script = runner_mod.sandbox_shell_prelude() + lsp.LeanLspSession._SERVE_SCRIPT
+    for mode in ("exit", "sleep"):
+        monkeypatch.setenv("PF_TEST_MODE", mode)
+        proc = runner.spawn_bash(script, cwd=str(ws), new_session=True)
+        try:
+            if mode == "sleep":
+                deadline = time.monotonic() + 20
+                while not any(p.name.startswith("pf-seccomp.") for p in tmpdir.iterdir()):
+                    assert time.monotonic() < deadline and proc.poll() is None, proc.stderr.read()
+                    time.sleep(0.05)
+                time.sleep(0.3)
+                os.kill(proc.pid, 15)
+            proc.wait(timeout=20)
+        finally:
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+        assert proc.returncode in (0, 143), (mode, proc.returncode, proc.stderr.read())
+        assert sorted(p.name for p in tmpdir.iterdir()) == [], (mode, list(tmpdir.iterdir()))
