@@ -1102,11 +1102,19 @@ def read_paper_artifacts(
     }
 
 
+MAX_INLINE_PAPER_PDF_BYTES = 32 * 1024 * 1024
+
+
+class PaperPdfTooLargeError(ValueError):
+    """Raised when a compiled paper PDF exceeds the inline JSON/base64 size cap."""
+
+
 def read_paper_pdf_bytes(
     project_id: str,
     *,
     runner: Optional[LeanRunner] = None,
     db_path: Optional[Path] = None,
+    max_bytes: Optional[int] = None,
 ) -> bytes:
     """Read compiled ``<workspace>/paper/paper.pdf`` bytes cleanly across local or WSL runner."""
     proj = store.get_project(project_id, db_path=db_path)
@@ -1116,7 +1124,20 @@ def read_paper_pdf_bytes(
     pdf_path = f"{proj['workspace_path'].rstrip('/')}/paper/paper.pdf"
     if not r.path_exists(pdf_path):
         raise FileNotFoundError(f"Compiled PDF not found at {pdf_path}.")
+    if max_bytes is not None:
+        rc_sz, out_sz, _ = r.run_bash('wc -c < "$1"', args=[pdf_path], timeout=10)
+        if rc_sz == 0 and (out_sz or "").strip().isdigit():
+            size = int(out_sz.strip())
+            if size > max_bytes:
+                raise PaperPdfTooLargeError(
+                    f"Compiled PDF is too large for inline display ({size:,} bytes > {max_bytes:,} byte limit)."
+                )
     rc, out, err = r.run_bash('base64 -w 0 "$1" 2>/dev/null || base64 "$1"', args=[pdf_path], timeout=30)
     if rc != 0:
         raise RuntimeError(f"Failed reading PDF: {err}")
-    return base64.b64decode("".join(out.split()))
+    pdf_bytes = base64.b64decode("".join(out.split()))
+    if max_bytes is not None and len(pdf_bytes) > max_bytes:
+        raise PaperPdfTooLargeError(
+            f"Compiled PDF is too large for inline display ({len(pdf_bytes):,} bytes > {max_bytes:,} byte limit)."
+        )
+    return pdf_bytes

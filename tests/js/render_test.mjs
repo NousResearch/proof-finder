@@ -401,7 +401,17 @@ assert.equal(findAll(tree, n => n.type === 'iframe').length, 0)
 
 restReply = p => (p.endsWith('/paper/pdf/data') ? { pdf_base64: Buffer.from('{"detail":"nope"}').toString('base64') } : {})
 findAll(tree, n => textOf(n).startsWith('View PDF'))[0].props.onClick()
-rt.render(pdfProps)
+const reopenedTree = rt.render(pdfProps)
+assert.equal(
+  findAll(reopenedTree, n => n.type === 'iframe' && revokedUrls.includes(n.props?.src)).length,
+  0,
+  'reopening the PDF must not render a previously revoked blob URL'
+)
+assert.equal(
+  findAll(reopenedTree, n => n.type === 'a' && revokedUrls.includes(n.props?.href)).length,
+  0,
+  'reopening the PDF must not link a previously revoked blob URL'
+)
 await flushAsync()
 tree = rt.render(pdfProps)
 assert.equal(findAll(tree, n => n.type === 'iframe').length, 0, 'a non-PDF payload must not render a frame')

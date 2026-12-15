@@ -3605,7 +3605,10 @@ function PaperPanel({ project, onRefresh, rest }) {
   // Desktop's own file:// page (and Desktop denies every target=_blank), and a new Webapp tab
   // does not carry a session-token login. Re-read when the run moves or the PDF size changes.
   useEffect(() => {
-    if (!pdfOpen || !hasPdf) return
+    if (!pdfOpen || !hasPdf) {
+      setPdf(prev => (prev.status === 'idle' && !prev.url && !prev.error ? prev : { status: 'idle', url: '', filename: '', error: '' }))
+      return
+    }
     let cancelled = false
     let objectUrl = ''
     setPdf({ status: 'loading', url: '', filename: '', error: '' })
@@ -5013,7 +5016,7 @@ function ProofsPage({ rest, launchChat, storage }) {
                             project,
                             rest,
                             onRefresh: () => queryClient.invalidateQueries({ queryKey: ['proof-finder', 'project', project.id] })
-                          })
+                          }, project.id)
                         : null,
 
                       activeTab === 'table'

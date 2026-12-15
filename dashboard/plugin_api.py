@@ -565,12 +565,21 @@ def get_project_paper_pdf_data(project_id: str) -> dict[str, Any]:
     so the panel decodes this into a ``blob:`` URL instead of linking ``/paper/pdf`` directly.
     """
     paper_mod = _mod("paper_pipeline")
+    max_bytes = getattr(paper_mod, "MAX_INLINE_PAPER_PDF_BYTES", 32 * 1024 * 1024)
+    too_large_exc = getattr(paper_mod, "PaperPdfTooLargeError", ValueError)
     try:
-        pdf_bytes = paper_mod.read_paper_pdf_bytes(project_id)
+        pdf_bytes = paper_mod.read_paper_pdf_bytes(project_id, max_bytes=max_bytes)
     except (KeyError, FileNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except too_large_exc as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if len(pdf_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Compiled PDF is too large for inline display ({len(pdf_bytes):,} bytes > {max_bytes:,} byte limit).",
+        )
     return {
         "project_id": project_id,
         "filename": f"{project_id}-paper.pdf",
