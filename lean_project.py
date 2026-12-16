@@ -8,12 +8,13 @@ import logging
 import re
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from .events import emit_event
 from .lean_lsp import get_lsp_pool
-from .runner import LeanRunner, load_runner_config
+from .runner import _MATHLIB_SEED_PACKAGES, LeanRunner, load_runner_config
 from . import store
 
 logger = logging.getLogger(__name__)
@@ -68,9 +69,11 @@ def _run_locked_lake_build(
         '  lake build "$@"\n'
         'fi\n'
     )
+    build_args = list(getattr(getattr(r, "config", None), "lake_build_args", ()) or ())
+    full_args = build_args + list(modules)
     with _workspace_build_lock(ws):
         get_lsp_pool().close_workspace_documents(ws)
-        return r.run_bash(script, args=modules, cwd=ws, timeout=timeout)
+        return r.run_bash(script, args=full_args, cwd=ws, timeout=timeout)
 
 
 def _extract_qualified_theorems(challenge_code: str) -> dict[str, str]:
@@ -158,8 +161,146 @@ def _lake_package_name(project_slug: str) -> str:
     return safe_name
 
 
-def _build_lakefile(project_slug: str, mathlib_rev: str) -> str:
+_SAFE_PKG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_ALLOWED_EXTRA_REQUIRE_KEYS = frozenset({"name", "path", "git", "rev"})
+_RESERVED_SEED_PACKAGES_LOWER = frozenset(pkg.lower() for pkg in _MATHLIB_SEED_PACKAGES)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _has_whitespace_or_control(value: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def validate_extra_require(raw: Any) -> dict[str, str]:
+    """Strictly validate and normalize a single operator-configured Lake ``[[require]]`` entry."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"extra_requires entries must be dicts (got {type(raw).__name__}).")
+    unknown_keys = sorted(str(k) for k in raw.keys() if str(k) not in _ALLOWED_EXTRA_REQUIRE_KEYS)
+    if unknown_keys:
+        raise ValueError(f"extra_requires entry contains unsupported keys: {', '.join(unknown_keys)}")
+
+    raw_name = raw.get("name")
+    if raw_name is None or not isinstance(raw_name, str):
+        raise ValueError(f"Invalid Lean package name in extra_requires: {raw_name!r}")
+    if _has_control_chars(raw_name):
+        raise ValueError(f"Invalid Lean package name in extra_requires: {raw_name!r}")
+    name = raw_name.strip()
+    if not name or not _SAFE_PKG_NAME_RE.fullmatch(name):
+        raise ValueError(f"Invalid Lean package name in extra_requires: {name!r}")
+    if name.lower() in _RESERVED_SEED_PACKAGES_LOWER:
+        raise ValueError(
+            f"extra_requires cannot override seeded Mathlib package {name!r} "
+            f"(reserved: {', '.join(sorted(_MATHLIB_SEED_PACKAGES))})."
+        )
+
+    def _clean_opt_str(field: str) -> str:
+        val = raw.get(field)
+        if val is None:
+            return ""
+        if not isinstance(val, str):
+            raise ValueError(f"extra_requires entry {name!r} field {field!r} must be a string.")
+        if "\x00" in val:
+            raise ValueError(f"extra_requires entry {name!r} field {field!r} contains NUL byte.")
+        if "\n" in val or "\r" in val:
+            raise ValueError(f"extra_requires entry {name!r} contains illegal newline characters.")
+        if _has_control_chars(val):
+            raise ValueError(f"extra_requires entry {name!r} field {field!r} contains illegal control characters.")
+        return val.strip()
+
+    path_val = _clean_opt_str("path")
+    git_val = _clean_opt_str("git")
+    rev_val = _clean_opt_str("rev")
+
+    if not path_val and not git_val:
+        raise ValueError(f"extra_requires entry {name!r} must specify 'path' or 'git'.")
+    if path_val and git_val:
+        raise ValueError(f"extra_requires entry {name!r} cannot specify both 'path' and 'git'.")
+
+    if path_val:
+        if rev_val:
+            raise ValueError(f"extra_requires entry {name!r} cannot specify 'rev' together with 'path'.")
+        if not path_val.startswith("/"):
+            raise ValueError(f"extra_requires entry {name!r} 'path' must be an absolute path (got {path_val!r}).")
+        posix_parts = PurePosixPath(path_val).parts
+        native_parts = Path(path_val).parts
+        raw_segments = re.split(r"[/\\]", path_val)
+        if ".." in posix_parts or ".." in native_parts or ".." in raw_segments:
+            raise ValueError(f"extra_requires entry {name!r} 'path' cannot contain '..' traversal segments.")
+        return {"name": name, "path": path_val}
+
+    if git_val.startswith("-"):
+        raise ValueError(f"extra_requires entry {name!r} 'git' cannot start with '-'.")
+    parsed_url = urlsplit(git_val)
+    if parsed_url.scheme != "https" or not parsed_url.hostname or not git_val.startswith("https://"):
+        raise ValueError(
+            f"extra_requires entry {name!r} 'git' must be an https:// URL (got {git_val!r})."
+        )
+    if _has_whitespace_or_control(git_val):
+        raise ValueError(f"extra_requires entry {name!r} 'git' cannot contain whitespace or control characters.")
+    if rev_val:
+        if rev_val.startswith("-"):
+            raise ValueError(f"extra_requires entry {name!r} 'rev' cannot start with '-'.")
+        if _has_whitespace_or_control(rev_val):
+            raise ValueError(f"extra_requires entry {name!r} 'rev' cannot contain whitespace or control characters.")
+        return {"name": name, "git": git_val, "rev": rev_val}
+    return {"name": name, "git": git_val}
+
+
+def validate_extra_requires(extra_requires: Any) -> list[dict[str, str]]:
+    """Validate an optional sequence of ``[[require]]`` entries, rejecting any malformed or seeded item."""
+    if extra_requires is None:
+        return []
+    if not isinstance(extra_requires, (list, tuple)):
+        raise ValueError(f"extra_requires must be a list of dicts (got {type(extra_requires).__name__}).")
+    return [validate_extra_require(entry) for entry in extra_requires]
+
+
+def _format_extra_requires(extra_requires: Optional[list[dict[str, str]]]) -> str:
+    """Validate and format optional extra ``[[require]]`` TOML stanzas for ``lakefile.toml``."""
+    validated = validate_extra_requires(extra_requires)
+    if not validated:
+        return ""
+    blocks: list[str] = []
+    seen: set[str] = set()
+    for entry in validated:
+        name = entry["name"]
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        lines = ["[[require]]", f"name = {json.dumps(name, ensure_ascii=False)}"]
+        if "path" in entry:
+            lines.append(f"path = {json.dumps(entry['path'], ensure_ascii=False)}")
+        else:
+            lines.append(f"git = {json.dumps(entry['git'], ensure_ascii=False)}")
+            if entry.get("rev"):
+                lines.append(f"rev = {json.dumps(entry['rev'], ensure_ascii=False)}")
+        blocks.append("\n".join(lines))
+    return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
+
+
+def _merge_extra_requires(
+    base: Optional[tuple[dict[str, str], ...] | list[dict[str, str]]],
+    override: Optional[list[dict[str, str]]],
+) -> list[dict[str, str]]:
+    by_name: dict[str, dict[str, str]] = {}
+    for source in (base, override):
+        for entry in validate_extra_requires(source):
+            by_name[entry["name"].lower()] = dict(entry)
+    return list(by_name.values())
+
+
+def _build_lakefile(
+    project_slug: str,
+    mathlib_rev: str,
+    *,
+    extra_requires: Optional[list[dict[str, str]]] = None,
+) -> str:
     safe_name = _lake_package_name(project_slug)
+    extra_block = _format_extra_requires(extra_requires)
     return f'''name = "{safe_name}"
 srcDir = "src"
 defaultTargets = ["Lemmas", "Main"]
@@ -171,7 +312,7 @@ relaxedAutoImplicit = false
 [[require]]
 name = "mathlib"
 git = "https://github.com/leanprover-community/mathlib4"
-rev = "{mathlib_rev}"
+rev = "{mathlib_rev}"{extra_block}
 
 [[lean_lib]]
 name = "Lemmas"
@@ -196,6 +337,7 @@ def init_project(
     description: str = "",
     initial_solution: Optional[str] = None,
     verify_challenge: bool = True,
+    extra_requires: Optional[list[dict[str, str]]] = None,
     runner: Optional[LeanRunner] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -209,6 +351,7 @@ def init_project(
     resolved_names = [item["name"] for item in root_lemmas]
 
     r = runner or LeanRunner(load_runner_config())
+    merged_requires = _merge_extra_requires(getattr(r.config, "extra_requires", ()), extra_requires)
     ws_root = r.expand_path(r.config.workspaces_root).rstrip("/")
     workspace = f"{ws_root}/{pid}"
     template = r.detect_mathlib_template()
@@ -263,7 +406,7 @@ done
     if not mathlib_rev:
         raise RuntimeError("Could not determine mathlib revision from template lake-manifest.json.")
 
-    lakefile_toml = _build_lakefile(pid, mathlib_rev)
+    lakefile_toml = _build_lakefile(pid, mathlib_rev, extra_requires=merged_requires)
     solution_code = initial_solution if initial_solution is not None else challenge_code
     comparator_cfg = json.dumps(
         {
@@ -282,6 +425,25 @@ done
     r.write_text(f"{workspace}/src/Lemmas/Init.lean", "-- Shared helper lemmas live under src/Lemmas/.\n")
     r.write_text(f"{workspace}/src/Main.lean", solution_code.rstrip() + "\n")
     r.write_text(f"{workspace}/comparator.json", comparator_cfg)
+
+    extra_names = [entry["name"] for entry in merged_requires]
+    if extra_names:
+        with _workspace_build_lock(workspace):
+            rc_upd, out_upd, err_upd = r.run_bash(
+                'lake update "$@"',
+                args=extra_names,
+                cwd=workspace,
+                timeout=max(r.config.default_timeout_seconds, 300),
+            )
+        if rc_upd != 0:
+            try:
+                r.run_bash('rm -rf -- "$1"', args=[workspace], timeout=30)
+            except Exception:
+                pass
+            diag = (out_upd + "\n" + err_upd).strip()[-2500:]
+            raise RuntimeError(
+                f"Failed to register extra_requires ({', '.join(extra_names)}) in lake-manifest.json:\n{diag}"
+            )
 
     if verify_challenge:
         with _workspace_build_lock(workspace):

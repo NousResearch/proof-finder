@@ -71,6 +71,18 @@ config_schema:
     type: int
     default: 7200
     description: "Timeout in seconds for asynchronous lake comparator verification runs (paranoid runs allow at least 14400s)."
+  lean_num_threads:
+    type: int
+    default: 0
+    description: "Optional LEAN_NUM_THREADS limit exported to Lean/Lake commands (0 leaves Lake's default)."
+  lake_build_args:
+    type: str
+    default: ""
+    description: "Optional extra CLI arguments passed to lake build (e.g. '--no-ansi' or '-q'; avoid global warning-as-error flags like '--wfail' because init/decompose/blueprint builds intentionally compile sorry stubs)."
+  extra_requires:
+    type: list
+    default: []
+    description: "Optional operator-configured list of extra Lake [[require]] entries ({name, path} or {name, git, rev?}) appended to new workspaces' lakefile.toml; cannot override seeded Mathlib packages."
   paper_author_name:
     type: str
     default: "Hermes Agent"
