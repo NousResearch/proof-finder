@@ -264,7 +264,11 @@ class LeanLspSession:
         self._err_reader = threading.Thread(target=self._stderr_loop, name="lean-lsp-stderr", daemon=True)
         self._reader.start()
         self._err_reader.start()
-        self._initialize()
+        try:
+            self._initialize()
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def alive(self) -> bool:
@@ -308,7 +312,7 @@ class LeanLspSession:
             raise
 
     def _initialize(self) -> None:
-        self._request(
+        init_resp = self._request(
             "initialize",
             {
                 "processId": None,
@@ -323,6 +327,8 @@ class LeanLspSession:
             },
             timeout=60.0,
         )
+        if isinstance(init_resp, dict) and init_resp.get("error") is not None:
+            raise RuntimeError(f"Lean LSP initialize error: {init_resp['error']}")
         self._send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
     def _read_exact(self, n: int) -> bytes:
@@ -606,13 +612,20 @@ class LeanLspSession:
             raise
 
         try:
-            self._request(
+            wait_resp = self._request(
                 "textDocument/waitForDiagnostics",
                 {"uri": uri, "version": version},
                 timeout=timeout,
             )
         except concurrent.futures.TimeoutError as exc:
             raise TimeoutError(f"Lean LSP elaboration timed out after {timeout:.0f}s for {rel_path}") from exc
+
+        if isinstance(wait_resp, dict) and wait_resp.get("error") is not None:
+            err = wait_resp["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            code = err.get("code") if isinstance(err, dict) else None
+            code_part = f" (code {code})" if code is not None else ""
+            raise RuntimeError(f"Lean LSP waitForDiagnostics error{code_part} for {rel_path}: {msg}")
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         if not self.alive:
