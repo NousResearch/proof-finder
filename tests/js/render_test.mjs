@@ -102,6 +102,8 @@ sdkStub.STATUSBAR_AREAS = { left: 'statusBar.left', right: 'statusBar.right' }
 sdkStub.TRANSCRIPT_DIRECTIVE_AREA = 'transcript.directive'
 sdkStub.cn = (...xs) => xs.filter(Boolean).join(' ')
 sdkStub.queryClient = { invalidateQueries: q => hooks.invalidate(q) }
+sdkStub.useQueryClient = () => sdkStub.queryClient
+sdkStub.usePluginI18n = () => (k => k)
 sdkStub.host = {
   onEvent: (ev, fn) => { stubEvents.push({ ev, fn }) },
   navigate: () => {},
@@ -147,7 +149,7 @@ const transformed = src
   .replace(/export\s+function\s+layoutProofDagRadial/g, 'function layoutProofDagRadial')
   .replace(/export\s+function\s+layoutProofDag/g, 'function layoutProofDag')
   .replace(/export\s+default\s+/g, 'const __default = ')
-  + '\n__out.default = __default; __out.layoutProofDag = layoutProofDag; __out.layoutProofDagRadial = layoutProofDagRadial; __out.wrapLemmaName = wrapLemmaName; __out.PaperPanel = PaperPanel; __out.pdfInlineUnsupported = pdfInlineUnsupported;\n'
+  + '\n__out.default = __default; __out.layoutProofDag = layoutProofDag; __out.layoutProofDagRadial = layoutProofDagRadial; __out.wrapLemmaName = wrapLemmaName; __out.PaperPanel = PaperPanel; __out.pdfInlineUnsupported = pdfInlineUnsupported; __out.ProofsPage = ProofsPage; __out.ModelPickerField = ModelPickerField;\n'
 
 const __out = {}
 vm.runInNewContext(transformed, { __sdk: sdkStub, __react: reactStub, __jsx: jsxStub, __out, console, Math, Map, Set, Array, Number, String, Object, Boolean, Date, encodeURIComponent, URL: TestURL, Blob, atob, navigator: testNavigator })
@@ -465,6 +467,42 @@ assert.ok(safariSave && safariSave.props.href.startsWith('blob:'), 'Safari shoul
 assert.equal(safariSave.props.download, 'demo-paper.pdf')
 testNavigator.userAgent = ''
 hooks = defaultHooks
+
+// 9. ProofsPage header ModelPickerField invalidates via qc (never undeclared invalidate()).
+const pageInvalidations = []
+const pageErrors = []
+const prevNotifyError = sdkStub.host.notifyError
+sdkStub.host.notifyError = (err, msg) => { pageErrors.push({ err, msg }) }
+hooks = {
+  useEffect: () => {},
+  useMemo: fn => fn(),
+  useRef: v => ({ current: v }),
+  useState: init => [typeof init === 'function' ? init() : init, () => {}],
+  useQuery: ({ queryKey }) => {
+    if (queryKey?.[1] === 'status') return { data: { env: { ready: true } }, isLoading: false }
+    if (queryKey?.[1] === 'projects') return { data: { projects: [{ id: 'demo', title: 'Demo', status: 'working', lemma_counts: { closed: 0, total: 1 } }] }, isLoading: false }
+    if (queryKey?.[1] === 'project') return { data: { project: { id: 'demo', title: 'Demo', status: 'working', lemma_counts: { closed: 0, total: 1 }, lemmas: [], deps: [], campaign: { id: 1, status: 'running' }, verifications: [] } }, isLoading: false }
+    return { data: null, isLoading: false }
+  },
+  useMutation: () => ({ mutate: () => {}, isPending: false }),
+  invalidate: q => pageInvalidations.push(q)
+}
+const proofsTree = __out.ProofsPage({
+  rest: async () => ({ ok: true }),
+  launchChat: () => {},
+  storage: { get: () => 'demo', set: () => {} }
+})
+const picker = findAll(proofsTree, n => n.type === __out.ModelPickerField)[0]
+assert.ok(picker && typeof picker.props?.onChange === 'function', 'ProofsPage should render header ModelPickerField')
+picker.props.onChange({ model: 'gpt-6.3-astra', provider: 'nous', effort: 'high' })
+await flushAsync()
+sdkStub.host.notifyError = prevNotifyError
+hooks = defaultHooks
+assert.equal(pageErrors.length, 0, `changing primary model threw error: ${pageErrors[0]?.err}`)
+assert.ok(
+  pageInvalidations.some(q => Array.isArray(q?.queryKey) && q.queryKey[0] === 'proof-finder'),
+  'changing primary model should invalidate proof-finder queries via qc'
+)
 
 console.log('desktop/plugin.js checks passed:', {
   areas: [...areas],

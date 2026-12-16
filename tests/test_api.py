@@ -2639,3 +2639,71 @@ def test_submit_lemma_and_disproof_rollback_workspace_on_rejection(pf_db, tmp_pa
     except _subprocess.TimeoutExpired:
         pass
     assert good_path.read_text(encoding="utf-8") == original_code
+
+
+def test_setup_endpoint_honors_configured_lean_toolchain(pf_pkg, monkeypatch):
+    api = _load_api_module()
+    runner_mod = api._mod("runner")
+
+    captured: dict[str, object] = {}
+    cfg = runner_mod.RunnerConfig(lean_toolchain="leanprover/lean4:v4.16.0")
+    monkeypatch.setattr(runner_mod, "load_runner_config", lambda: cfg)
+    monkeypatch.setattr(
+        runner_mod.LeanRunner,
+        "start_base_setup",
+        lambda self, seed_from=None, lean_toolchain=None: (
+            captured.update({"seed_from": seed_from, "lean_toolchain": lean_toolchain}) or {"started": True}
+        ),
+    )
+
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/proof-finder")
+    client = TestClient(app)
+    resp = client.post("/api/plugins/proof-finder/setup", json={})
+    assert resp.status_code == 200
+    assert captured["lean_toolchain"] == "leanprover/lean4:v4.16.0"
+
+
+def test_search_declarations_posix_grep_fallback(pf_pkg, tmp_path):
+    import os
+    import shutil
+    import subprocess as _subprocess
+    import pytest
+
+    if os.name != "posix" or not shutil.which("grep"):
+        pytest.skip("POSIX grep not available")
+
+    search_mod = importlib.import_module(f"{pf_pkg}.search")
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "Demo.lean").write_text(
+        "@[simp] private theorem my_helper (n : Nat) : n = n := by rfl\n"
+        "lemma other_fact : True := by trivial\n",
+        encoding="utf-8",
+    )
+
+    class _NoRgRunner:
+        def run_bash(self, script, args=None, cwd=None, timeout=30):
+            # Hide rg by pointing PATH to a minimal directory containing only standard grep/head.
+            bin_dir = tmp_path / "no_rg_bin"
+            bin_dir.mkdir(exist_ok=True)
+            for tool in ("grep", "head"):
+                target = shutil.which(tool)
+                link = bin_dir / tool
+                if target and not link.exists():
+                    link.symlink_to(target)
+            env = dict(os.environ, PATH=str(bin_dir))
+            bash_bin = shutil.which("bash") or "/bin/bash"
+            proc = _subprocess.run(
+                [bash_bin, "-c", script, "_", *(args or [])],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            return proc.returncode, proc.stdout, proc.stderr
+
+    res = search_mod.search_declarations(str(tmp_path), "my_helper", scope="project", runner=_NoRgRunner())
+    assert len(res["matches"]) == 1
+    assert res["matches"][0]["module"] == "Demo"
+    assert "my_helper" in res["matches"][0]["declaration"]
