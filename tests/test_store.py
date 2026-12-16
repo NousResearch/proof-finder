@@ -124,3 +124,24 @@ def test_project_dag_attempts_and_verification_gates(pf_db, pf_pkg):
     assert v2_done["status"] == "accepted"
     assert store.get_project("inf-primes")["status"] == "verified"
     assert store.get_lemma(root_id)["status"] == "verified"
+
+
+def test_paper_run_preserves_zero_max_revisions(pf_db, pf_pkg, tmp_path):
+    store = importlib.import_module(f"{pf_pkg}.store")
+    store.create_project(
+        project_id="audit-only",
+        title="Audit Only",
+        description="Audit run",
+        workspace_path=str(tmp_path / "ws"),
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256="a" * 64,
+        theorem_names=["t"],
+        root_lemmas=[{"name": "t", "module_path": "src/Main.lean", "statement": "theorem t : True"}],
+    )
+    run = store.create_paper_run(project_id="audit-only", max_revisions=0)
+    assert run["max_revisions"] == 0
+    fetched = store.get_latest_paper_run("audit-only")
+    assert fetched is not None and fetched["max_revisions"] == 0
+    updated = store.update_paper_run(run["id"], status="refereeing")
+    assert updated["max_revisions"] == 0

@@ -2639,3 +2639,131 @@ def test_submit_lemma_and_disproof_rollback_workspace_on_rejection(pf_db, tmp_pa
     except _subprocess.TimeoutExpired:
         pass
     assert good_path.read_text(encoding="utf-8") == original_code
+
+
+def test_parse_verdict_file_markdown_fallback_handles_template_heading_and_history(pf_pkg, tmp_path):
+    pp = importlib.import_module(f"{pf_pkg}.paper_pipeline")
+
+    class _FakeRunner:
+        def __init__(self, report_text: str):
+            self.report_text = report_text
+
+        def path_exists(self, path: str) -> bool:
+            return path.endswith("REFEREE_REPORT.md")
+
+        def read_text(self, path: str) -> str:
+            return self.report_text
+
+    # Prompt's own heading lists both options; body says REVISE -> must NOT approve.
+    r1 = _FakeRunner("## Verdict (`APPROVED` or `REVISE`)\n\n**REVISE** — Theorem 1.1 overclaims.\n")
+    assert pp._parse_verdict_file(r1, str(tmp_path))["verdict"] == "revise"
+
+    # Historical approval followed by current REVISE -> must NOT approve.
+    r2 = _FakeRunner("Previous verdict: approved.\n\n## Final Verdict\n**REVISE**\n")
+    assert pp._parse_verdict_file(r2, str(tmp_path))["verdict"] == "revise"
+
+    # Template heading followed by APPROVED -> approves cleanly.
+    r3 = _FakeRunner("## Verdict (`APPROVED` or `REVISE`)\n\n**APPROVED** — ready for publication.\n")
+    assert pp._parse_verdict_file(r3, str(tmp_path))["verdict"] == "approved"
+
+    # Explicit single-line Verdict: APPROVED -> approves cleanly.
+    r4 = _FakeRunner("### Summary\nAll proofs match.\n**Verdict:** APPROVED\n")
+    assert pp._parse_verdict_file(r4, str(tmp_path))["verdict"] == "approved"
+
+    # Negated or conditional prose must fail safe to revise (never falsely approve).
+    r5 = _FakeRunner("Verdict: NOT APPROVED\n")
+    assert pp._parse_verdict_file(r5, str(tmp_path))["verdict"] == "revise"
+
+    r6 = _FakeRunner("The verdict cannot be approved until Theorem 1.1 is fixed.\n")
+    assert pp._parse_verdict_file(r6, str(tmp_path))["verdict"] == "revise"
+
+    r7 = _FakeRunner("**Verdict:** REVISE\n\nThe verdict can change to approved once the gap is fixed.\n")
+    assert pp._parse_verdict_file(r7, str(tmp_path))["verdict"] == "revise"
+
+
+def test_reconcile_paper_run_idempotency_key_and_zero_max_revisions(pf_pkg, pf_db, tmp_path, monkeypatch):
+    store = importlib.import_module(f"{pf_pkg}.store")
+    pp = importlib.import_module(f"{pf_pkg}.paper_pipeline")
+    campaigns = importlib.import_module(f"{pf_pkg}.campaigns")
+
+    ws = tmp_path / "ws-paper"
+    paper_dir = ws / "paper"
+    paper_dir.mkdir(parents=True)
+    (paper_dir / "paper.tex").write_text("\\documentclass{article}\n", encoding="utf-8")
+    (paper_dir / "referee_verdict.json").write_text(
+        '{"verdict": "revise", "blocking_issues": ["fix gap"], "summary": "Needs work"}',
+        encoding="utf-8",
+    )
+    store.create_project(
+        project_id="paper-idem",
+        title="Paper Idem",
+        description="Paper idempotency test",
+        workspace_path=str(ws),
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256="a" * 64,
+        theorem_names=["t"],
+        root_lemmas=[{"name": "t", "module_path": "src/Main.lean", "statement": "theorem t : True"}],
+        db_path=pf_db,
+    )
+    run = store.create_paper_run(
+        project_id="paper-idem",
+        status="authoring",
+        max_revisions=0,
+        paper_dir=str(paper_dir),
+        db_path=pf_db,
+    )
+    store.update_paper_run(run["id"], kanban_task_id="task-auth-1", db_path=pf_db)
+
+    created_kwargs: list[dict] = []
+
+    class _DummyConn:
+        def close(self):
+            pass
+
+    class _FakeKanbanDb:
+        @staticmethod
+        def get_task(conn, tid):
+            return {"id": tid, "status": "done"}
+
+        @staticmethod
+        def get_runs(conn, tid):
+            return [{"summary": "drafted"}]
+
+        @staticmethod
+        def create_task(conn, **kwargs):
+            created_kwargs.append(kwargs)
+            return "task-ref-1"
+
+    class _FakeConnect:
+        @staticmethod
+        def connect(board=None):
+            return _DummyConn()
+
+    class _FakeRunner:
+        mode = "local"
+
+        def path_exists(self, path):
+            return Path(path).exists()
+
+        def read_text(self, path):
+            return Path(path).read_text(encoding="utf-8")
+
+        def run_bash(self, *args, **kwargs):
+            return 0, "", ""
+
+    monkeypatch.setattr(campaigns, "_kanban_modules", lambda: (_FakeKanbanDb, None, _FakeConnect, None))
+    monkeypatch.setattr(campaigns, "_nudge_dispatcher_async", lambda board=None: None)
+
+    # 1. Authoring -> refereeing passes deterministic idempotency_key tied to run id and completed task id.
+    after_author = pp.reconcile_paper_run("paper-idem", runner=_FakeRunner(), db_path=pf_db)
+    assert after_author["status"] == "refereeing"
+    assert len(created_kwargs) == 1
+    assert created_kwargs[0].get("idempotency_key") == f"pf-paper:{run['id']}:referee:r0:from:task-auth-1"
+
+    # 2. Refereeing with verdict=revise and max_revisions=0 stops in needs_review instead of revising.
+    after_ref = pp.reconcile_paper_run("paper-idem", runner=_FakeRunner(), db_path=pf_db)
+    assert after_ref["status"] == "needs_review"
+    assert after_ref["max_revisions"] == 0
+    assert "max_revisions=0" in after_ref["last_error"]
+    assert len(created_kwargs) == 1
