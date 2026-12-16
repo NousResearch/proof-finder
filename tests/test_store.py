@@ -6,6 +6,184 @@ import importlib
 import pytest
 
 
+def _make_simple_project(store, project_id: str = "p-invariants"):
+    return store.create_project(
+        project_id=project_id,
+        title="Store invariants test",
+        description="Test project",
+        workspace_path=f"/tmp/ws/{project_id}",
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256="a" * 64,
+        theorem_names=["main_thm"],
+        root_lemmas=[
+            {"name": "main_thm", "module_path": "src/Main.lean", "statement": "theorem main_thm : True"}
+        ],
+    )
+
+
+def test_record_attempt_preserves_accepted_lemma_code_and_error(pf_db, pf_pkg):
+    store = importlib.import_module(f"{pf_pkg}.store")
+    detail = _make_simple_project(store, "preserve-code")
+    root_id = detail["lemmas"][0]["id"]
+    subs = store.add_decomposition(
+        project_id="preserve-code",
+        parent_lemma_ref="main_thm",
+        sublemmas=[{"name": "helper_bad", "statement": "lemma helper_bad : False"}],
+    )
+    helper_id = subs[0]["id"]
+
+    accepted_code = "theorem main_thm : True := trivial\n"
+    store.mark_lemma_proved(
+        project_id="preserve-code",
+        lemma_ref="main_thm",
+        code=accepted_code,
+        axioms=["propext"],
+    )
+    # A rejected retry must log the attempt without overwriting accepted code or last_error.
+    store.record_attempt(
+        project_id="preserve-code",
+        lemma_ref="main_thm",
+        strategy="submit_lemma (lake build failed)",
+        outcome="failed",
+        lesson="type mismatch",
+        error_count=1,
+        code="theorem main_thm : True := by sorry\n",
+    )
+    ld = store.get_lemma_detail(root_id)
+    assert ld["status"] == "proved"
+    assert ld["attempts_count"] == 1
+    assert ld["code"] == accepted_code
+    assert ld["last_error"] == ""
+
+    # A new accepted proof via mark_lemma_proved still updates the stored code cleanly.
+    better_code = "theorem main_thm : True := by exact trivial\n"
+    store.mark_lemma_proved(
+        project_id="preserve-code",
+        lemma_ref="main_thm",
+        code=better_code,
+        axioms=["propext"],
+    )
+    assert store.get_lemma(root_id)["code"] == better_code
+
+    # Transitioning an open non-root helper to disproved records its counterexample code,
+    # while a subsequent failed retry leaves that disproved code intact.
+    counterexample_code = "-- counterexample sketch\n"
+    store.record_attempt(
+        project_id="preserve-code",
+        lemma_ref="helper_bad",
+        strategy="counterexample",
+        outcome="disproved",
+        lesson="falsified at n = 0",
+        code=counterexample_code,
+    )
+    assert store.get_lemma(helper_id)["status"] == "disproved"
+    assert store.get_lemma(helper_id)["code"] == counterexample_code
+
+    store.record_attempt(
+        project_id="preserve-code",
+        lemma_ref="helper_bad",
+        strategy="stale retry",
+        outcome="failed",
+        lesson="stale failure",
+        code="broken retry\n",
+    )
+    helper = store.get_lemma(helper_id)
+    assert helper["status"] == "disproved"
+    assert helper["code"] == counterexample_code
+    assert helper["attempts_count"] == 2
+
+
+def test_manuscript_writer_forbids_referee_verdicts_and_enforces_draft_cap_on_update(pf_db, pf_pkg):
+    store = importlib.import_module(f"{pf_pkg}.store")
+    _make_simple_project(store, "ms-guards")
+
+    for forbidden in ("approved", "refuted", "needs_revision"):
+        with pytest.raises(ValueError, match="author manuscript status"):
+            store.create_or_update_manuscript(
+                project_id="ms-guards",
+                title="Self verdict",
+                body_markdown="Claimed proof.",
+                status=forbidden,
+            )
+
+    d1 = store.create_or_update_manuscript(
+        project_id="ms-guards", title="Draft 1", body_markdown="v1", status="drafting"
+    )
+    store.create_or_update_manuscript(
+        project_id="ms-guards", title="Draft 2", body_markdown="v1", status="drafting"
+    )
+    m3 = store.create_or_update_manuscript(
+        project_id="ms-guards", title="Submitted 3", body_markdown="full", status="under_review"
+    )
+
+    # Revising an already-drafting manuscript in place remains allowed at the cap.
+    d1_v2 = store.create_or_update_manuscript(
+        project_id="ms-guards",
+        manuscript_id=d1["id"],
+        title="Draft 1",
+        body_markdown="v2",
+        status="drafting",
+    )
+    assert d1_v2["version"] == 2
+
+    # Transitioning a non-drafting manuscript back into drafting must respect MAX_ACTIVE_DRAFT_MANUSCRIPTS,
+    # and a failed cap check must roll back any supersede_manuscript_id update in the same call.
+    m4 = store.create_or_update_manuscript(
+        project_id="ms-guards", title="Submitted 4", body_markdown="other", status="under_review"
+    )
+    with pytest.raises(ValueError, match="Active drafting manuscript cap"):
+        store.create_or_update_manuscript(
+            project_id="ms-guards",
+            manuscript_id=m3["id"],
+            supersede_manuscript_id=m4["id"],
+            title="Submitted 3",
+            body_markdown="revived",
+            status="drafting",
+        )
+    assert store.get_manuscript(m4["id"])["status"] == "under_review"
+
+    # Retiring an existing active draft via supersede_manuscript_id frees a slot atomically.
+    m3_revived = store.create_or_update_manuscript(
+        project_id="ms-guards",
+        manuscript_id=m3["id"],
+        supersede_manuscript_id=d1["id"],
+        title="Submitted 3",
+        body_markdown="revived",
+        status="drafting",
+    )
+    assert m3_revived["status"] == "drafting"
+    assert store.get_manuscript(d1["id"])["status"] == "superseded"
+
+
+def test_bulk_register_blueprint_preserves_depends_on_chain(pf_db, pf_pkg):
+    store = importlib.import_module(f"{pf_pkg}.store")
+    detail = _make_simple_project(store, "bp-dag")
+    root_id = detail["lemmas"][0]["id"]
+
+    reg = store.bulk_register_blueprint(
+        project_id="bp-dag",
+        modules=[
+            {"name": "base", "statement": "lemma base : True"},
+            {"name": "mid", "statement": "lemma mid : True", "depends_on": ["base"]},
+            {"name": "top", "statement": "lemma top : True", "depends_on": ["mid"]},
+            {"name": "orphan_helper", "statement": "lemma orphan_helper : True"},
+        ],
+    )
+    assert reg["modules_registered"] == 4
+    assert reg["edges_added"] == 4
+
+    proj = store.get_project_detail("bp-dag")
+    by_name = {lem["name"]: lem["id"] for lem in proj["lemmas"]}
+    edges = {(d["parent"], d["child"]) for d in proj["deps"]}
+    assert edges == {
+        (root_id, by_name["top"]),
+        (by_name["top"], by_name["mid"]),
+        (by_name["mid"], by_name["base"]),
+        (root_id, by_name["orphan_helper"]),
+    }
+
+
 def test_project_dag_attempts_and_verification_gates(pf_db, pf_pkg):
     store = importlib.import_module(f"{pf_pkg}.store")
 
