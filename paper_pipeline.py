@@ -514,6 +514,7 @@ def _dispatch_paper_task(
     model: str,
     provider: str,
     effort: str,
+    idempotency_key: Optional[str] = None,
 ) -> str:
     kanban_db, _, kanban_db_connect, _ = campaigns._kanban_modules()
     board = run.get("board") or campaigns.KANBAN_BOARD
@@ -526,6 +527,8 @@ def _dispatch_paper_task(
         "max_runtime_seconds": 5400,
         "max_retries": 1,
     }
+    if idempotency_key:
+        kwargs["idempotency_key"] = idempotency_key
     if model:
         kwargs["model_override"] = model
         if provider:
@@ -540,6 +543,46 @@ def _dispatch_paper_task(
         conn.close()
     campaigns._nudge_dispatcher_async(board=board)
     return task_id
+
+
+def _extract_markdown_verdict(txt: str) -> str:
+    """Extract an explicit APPROVED/REVISE verdict from REFEREE_REPORT.md, failing safe to 'revise'."""
+    lines = txt.splitlines()
+    verdicts: list[str] = []
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        has_revise = bool(re.search(r"\brevise\b", low))
+
+        # Single-line explicit verdict directly following a line-start Verdict label
+        # (e.g. 'Verdict: APPROVED' or '**Verdict:** REVISE'), rejecting negated prose
+        # such as 'Verdict: NOT APPROVED' and template lines mentioning both options.
+        m = re.match(r"^[#>\s*_`-]*(?:final\s+)?verdict[\s*_`:=\u2013\u2014-]*(approved|revise)\b", low)
+        if m and not (m.group(1) == "approved" and has_revise):
+            verdicts.append(m.group(1))
+            continue
+
+        # Section heading form (e.g. '## Verdict (`APPROVED` or `REVISE`)' or '## 4. Verdict')
+        # followed by an explicit verdict line (e.g. '**REVISE**').
+        if re.match(r"^(?:#+\s*)?(?:\d+\.\s*)?(?:[*_`]*)(?:final\s+)?verdict\b", low):
+            checked = 0
+            for nxt in lines[idx + 1 :]:
+                cand = nxt.strip()
+                if not cand:
+                    continue
+                checked += 1
+                cand_low = cand.lower()
+                cand_rev = bool(re.search(r"\brevise\b", cand_low))
+                m_next = re.match(r"^(?:[-*]\s*)?(?:[*_`]*)(approved|revise)\b", cand_low)
+                if m_next and not (m_next.group(1) == "approved" and cand_rev):
+                    verdicts.append(m_next.group(1))
+                    break
+                if checked >= 3 or cand.startswith("#"):
+                    break
+
+    return verdicts[-1] if verdicts else "revise"
 
 
 def _parse_verdict_file(runner: LeanRunner, paper_dir: str) -> dict[str, Any]:
@@ -566,8 +609,7 @@ def _parse_verdict_file(runner: LeanRunner, paper_dir: str) -> dict[str, Any]:
     rpath = f"{paper_dir}/REFEREE_REPORT.md"
     if runner.path_exists(rpath):
         txt = runner.read_text(rpath)
-        m = re.search(r"verdict[^a-zA-Z]*(approved|revise)", txt, re.IGNORECASE)
-        v = m.group(1).lower() if m else "revise"
+        v = _extract_markdown_verdict(txt)
         return {
             "verdict": v,
             "blocking_issues": [] if v == "approved" else ["See REFEREE_REPORT.md for blocking issues."],
@@ -736,7 +778,8 @@ def continue_paper_run(
     merged_notes = notes.strip() or (run.get("notes") or "")
 
     if status == "needs_review":
-        new_max = int(run.get("max_revisions") or 2) + max(1, int(extra_revisions))
+        cur_max = 2 if run.get("max_revisions") is None else int(run["max_revisions"])
+        new_max = cur_max + max(1, int(extra_revisions))
         next_round = int(run.get("revision_round") or 0) + 1
         ref_report = ""
         try:
@@ -954,6 +997,7 @@ def _reconcile_paper_run_locked(
             model=run.get("referee_model") or "",
             provider=run.get("referee_provider") or "",
             effort=run.get("referee_effort") or "",
+            idempotency_key=f"pf-paper:{run['id']}:referee:r{rev_round}:from:{tid}",
         )
         updated = store.update_paper_run(
             run["id"],
@@ -985,7 +1029,7 @@ def _reconcile_paper_run_locked(
             return updated
 
         rev_round = int(run.get("revision_round") or 0)
-        max_rev = int(run.get("max_revisions") or 2)
+        max_rev = 2 if run.get("max_revisions") is None else int(run["max_revisions"])
         if rev_round >= max_rev:
             updated = store.update_paper_run(
                 run["id"],
@@ -1024,6 +1068,7 @@ def _reconcile_paper_run_locked(
             model=run.get("author_model") or "",
             provider=run.get("author_provider") or "",
             effort=run.get("author_effort") or "",
+            idempotency_key=f"pf-paper:{run['id']}:revise:r{next_round}:from:{tid}",
         )
         updated = store.update_paper_run(
             run["id"],

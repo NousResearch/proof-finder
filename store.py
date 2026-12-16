@@ -1672,7 +1672,7 @@ def _row_to_paper_run(row: sqlite3.Row) -> dict[str, Any]:
         "project_id": row["project_id"],
         "status": row["status"],
         "revision_round": int(row["revision_round"] or 0),
-        "max_revisions": int(row["max_revisions"] or 2),
+        "max_revisions": 2 if row["max_revisions"] is None else int(row["max_revisions"]),
         "author_model": row["author_model"] or "",
         "author_provider": row["author_provider"] or "",
         "author_effort": row["author_effort"] or "",
@@ -1822,7 +1822,7 @@ def update_paper_run(
             (
                 next_status,
                 int(revision_round) if revision_round is not None else int(row["revision_round"] or 0),
-                max(0, min(int(max_revisions), 8)) if max_revisions is not None else int(row["max_revisions"] or 2),
+                max(0, min(int(max_revisions), 8)) if max_revisions is not None else (2 if row["max_revisions"] is None else int(row["max_revisions"])),
                 author_effort.strip() if author_effort is not None else (row["author_effort"] or ""),
                 referee_effort.strip() if referee_effort is not None else (row["referee_effort"] or ""),
                 kanban_task_id.strip() if kanban_task_id is not None else (row["kanban_task_id"] or ""),
