@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 from .runner import LeanRunner, load_runner_config
 
-_DECL_PREFIX = r"^(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable|unsafe|partial)\s+)*(?:theorem|lemma|def|abbrev|structure|class|inductive|instance)\s+"
+_DECL_PREFIX = r"^(@\[[^]]*\][[:space:]]*)?((private|protected|noncomputable|unsafe|partial)[[:space:]]+)*(theorem|lemma|def|abbrev|structure|class|inductive|instance)[[:space:]]+"
 
 
 def _path_to_module(rel_path: str) -> str:

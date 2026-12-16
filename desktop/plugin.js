@@ -4748,7 +4748,7 @@ function ProofsPage({ rest, launchChat, storage }) {
                           kind: 'success',
                           message: `Primary prover updated for next round: ${next?.model || 'profile default'}.`
                         })
-                        invalidate()
+                        qc.invalidateQueries({ queryKey: [ID] })
                       })
                       .catch(err => host.notifyError(err, 'Could not update primary model.'))
                   }

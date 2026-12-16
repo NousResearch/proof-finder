@@ -64,7 +64,11 @@ def start_setup(payload: Optional[dict[str, Any]] = Body(default=None)) -> dict[
     body = payload or {}
     r = runner_mod.LeanRunner(runner_mod.load_runner_config())
     seed_from = str(body.get("seed_from") or "").strip() or None
-    toolchain = str(body.get("lean_toolchain") or "").strip() or runner_mod._DEFAULT_LEAN_TOOLCHAIN
+    toolchain = (
+        str(body.get("lean_toolchain") or "").strip()
+        or r.config.lean_toolchain
+        or runner_mod._DEFAULT_LEAN_TOOLCHAIN
+    )
     try:
         return r.start_base_setup(seed_from=seed_from, lean_toolchain=toolchain)
     except Exception as exc:
