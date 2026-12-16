@@ -1958,7 +1958,7 @@ function buildDraftChallengePrompt({ idea, reference, blind }) {
   lines.push(
     'Please follow Phase 0 of proof-finder:proof-worker:',
     '1. Work back and forth with me in plain language to pin down the definitions, ambient types, quantifiers, and edge cases.',
-    '2. Use ONLY `lean_search` and `lean_check` (omit `project_id` to run in standalone Mathlib scratch mode) to check Mathlib names and type-check candidate statements, `#check`, and satisfiability `example`s. Do NOT invoke `lean`, `lake`, or `wsl` via `terminal`, and do NOT load other Lean or Windows/WSL skills.',
+    '2. Use ONLY `lean_search` and `lean_check` (omit `project_id` to run in standalone Mathlib scratch mode) to check Mathlib names and type-check candidate statements, `#check`, and satisfiability `example`s. Do NOT invoke `lean`, `lake`, `wsl`, or `ssh` via `terminal`, and do NOT load other Lean or Windows/WSL skills.',
     '3. Once your proposed Challenge.lean (ending with `:= by sorry`) compiles and passes your sanity checks, call `proof_propose_challenge` (you may call it a second time if offering a distinct variant) and include each returned `::proof-draft{id="..."}` line on its own paragraph so I can review, edit, lock, and start proving with one click.',
     '4. Do NOT call `proof_create_project` directly while drafting — let me approve via the card or explicitly tell you to lock.'
   )
@@ -1973,7 +1973,7 @@ function buildLockedProvingHandoff(project, { blind = false } = {}) {
     `Challenge "${project.id}" (${project.title}) is now locked (Challenge.lean SHA-256: ${(project.challenge_sha256 || '').slice(0, 12)}).`,
     'Proceed with proving it following `proof-finder:proof-worker`:',
     '- Call `proof_status` first and emit `::proof-status{project="' + project.id + '"}` on its own line.',
-    '- Use ONLY `proof_*` and `lean_*` tools for all Lean work (do not invoke `lean`, `lake`, or `wsl` via `terminal`).',
+    '- Use ONLY `proof_*` and `lean_*` tools for all Lean work (do not invoke `lean`, `lake`, `wsl`, or `ssh` via `terminal`).',
     '- Decompose non-trivial goals into clean helper lemmas under `src/Lemmas/` via `proof_decompose`, dispatch parallel `delegate_task` workers on independent open leaves, promote clean proofs via `proof_submit_lemma`, and finish with `proof_verify` once `src/Main.lean` is closed.'
   ]
   if (blind) {
@@ -1986,7 +1986,7 @@ function buildProveProjectPrompt(project) {
   return [
     `Load ONLY skill "proof-finder:proof-worker" and work on proof-finder project "${project.id}" (${project.title}).`,
     'Call `proof_status` first to read the locked theorem statement, existing lemmas, and any recorded dead ends.',
-    'Use ONLY the `proof_*` and `lean_*` tools for all Lean work (do not run `lean`, `lake`, or `wsl` via `terminal`).',
+    'Use ONLY the `proof_*` and `lean_*` tools for all Lean work (do not run `lean`, `lake`, `wsl`, or `ssh` via `terminal`).',
     'Decompose non-trivial goals into clean helper lemmas under `src/Lemmas/` with `proof_decompose`, dispatch parallel `delegate_task` workers on independent open leaves, promote clean proofs via `proof_submit_lemma`, and finish with `proof_verify` once `src/Main.lean` is closed.'
   ].join('\n')
 }
@@ -4682,7 +4682,7 @@ function ProofsPage({ rest, launchChat, storage }) {
               env
                 ? env.ready
                   ? jsx(Tip, {
-                      label: `${env.runner_mode === 'wsl' ? `WSL (${env.wsl_distro})` : 'Local'} · ${env.lean_version} ready`,
+                      label: `${env.runner_mode === 'wsl' ? `WSL (${env.wsl_distro})` : env.runner_mode === 'ssh' ? (env.ssh_target ? `SSH: ${env.ssh_target}` : 'SSH') : 'Local'} · ${env.lean_version} ready`,
                       children: jsx('span', {
                         className: 'inline-flex items-center',
                         children: jsx(ColorDot, { tone: 'good', size: 8 })

@@ -41,7 +41,7 @@ Overview of the four-phase discovery pipeline, verification gates, and isolation
 ## Sandboxing and blind mode
 
 - **`math_python` sandbox:** Runs inside `bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --unshare-net --die-with-parent`
-  on Linux/WSL so experiments cannot modify host files or access the network. On hosts without
+  on Linux, WSL, and remote Linux SSH hosts so experiments cannot modify host files or access the network. On hosts without
   `bwrap` (such as macOS), it falls back to a temporary working directory subprocess.
 - **Blind mode (`blind=True`):** Enforced via Hermes's `pre_tool_call` hook keyed on
   `HERMES_KANBAN_TASK`, blocking `web_*`, `browser_*`, and network shell/code calls for blind
@@ -49,4 +49,4 @@ Overview of the four-phase discovery pipeline, verification gates, and isolation
   external hints cannot leak. Interactive user chats are never blocked.
 - **Host execution scope:** The plugin runs in the Hermes plugin host (`plugins.isolation: host`)
   and invokes `lean`, `lake`, `rg`, `bwrap`, and optional `tectonic`/`pdftoppm` inside the
-  configured local or WSL runner environment.
+  configured local, WSL, or SSH runner environment.
