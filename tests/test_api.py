@@ -2639,3 +2639,228 @@ def test_submit_lemma_and_disproof_rollback_workspace_on_rejection(pf_db, tmp_pa
     except _subprocess.TimeoutExpired:
         pass
     assert good_path.read_text(encoding="utf-8") == original_code
+
+
+def test_submit_lemma_and_disproof_optional_code_reads_disk(pf_db, tmp_path: Path, monkeypatch):
+    """Omitting `code` on proof_submit_lemma / proof_submit_disproof reads the file from disk without rewriting it."""
+    import hashlib
+    import json
+    import pytest
+
+    api = _load_api_module()
+    store = api._mod("store")
+    lp = api._mod("lean_project")
+    pf_tools = api._mod("pf_tools")
+    runner_mod = api._mod("runner")
+    store.reset_schema_cache()
+
+    ws = tmp_path / "disk-submit-ws"
+    (ws / "src" / "Lemmas").mkdir(parents=True)
+    chal_text = "theorem target_thm : True := by sorry\n"
+    (ws / "Challenge.lean").write_bytes(chal_text.encode("utf-8"))
+    chal_sha = hashlib.sha256(chal_text.encode("utf-8")).hexdigest()
+
+    good_path = ws / "src" / "Lemmas" / "Good.lean"
+    good_code = "import Mathlib\ntheorem good : True := trivial\n"
+    good_path.write_text(good_code, encoding="utf-8")
+
+    store.create_project(
+        project_id="disk-demo",
+        title="Disk Submit Demo",
+        description="",
+        workspace_path=str(ws),
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256=chal_sha,
+        theorem_names=["target_thm"],
+        root_lemmas=[{"name": "target_thm", "module_path": "src/Main.lean", "statement": "theorem target_thm : True"}],
+        db_path=pf_db,
+    )
+    store.add_decomposition(
+        project_id="disk-demo",
+        parent_lemma_ref="target_thm",
+        sublemmas=[
+            {"name": "good", "module_path": "src/Lemmas/Good.lean", "statement": "theorem good : True"},
+            {"name": "missing_mod", "module_path": "src/Lemmas/Missing.lean", "statement": "theorem missing_mod : True"},
+        ],
+        db_path=pf_db,
+    )
+
+    writes: list[str] = []
+    rm_calls: list[list[str]] = []
+    build_calls: list[list[str]] = []
+    axiom_ok = [True]
+    build_ok = [True]
+
+    class DiskFakeRunner:
+        mode = "local"
+        config = runner_mod.RunnerConfig(mode="local", default_timeout_seconds=10)
+
+        def path_exists(self, p):
+            return Path(p).exists()
+
+        def read_text(self, p):
+            return Path(p).read_text(encoding="utf-8")
+
+        def file_sha256(self, p):
+            return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+        def write_text(self, p, text):
+            writes.append(str(p))
+            Path(p).parent.mkdir(parents=True, exist_ok=True)
+            Path(p).write_text(text, encoding="utf-8")
+
+        def run_bash(self, script, args=None, cwd=None, stdin_text=None, timeout=10):
+            if "rm -f --" in script:
+                rm_calls.append(list(args or []))
+                return (0, "", "")
+            if "lake build" in script:
+                build_calls.append(list(args or []))
+                if not build_ok[0]:
+                    return (1, "", "compile error")
+                return (0, "built", "")
+            if "lake env lean --stdin" in script:
+                decl = "good" if stdin_text is not None else "disproof_main"
+                if axiom_ok[0]:
+                    return (0, f"'{decl}' depends on axioms: [propext]\n", "")
+                return (0, f"'{decl}' depends on axioms: [sorryAx]\n", "")
+            return (0, "", "")
+
+    fr = DiskFakeRunner()
+
+    # 1. Tool schema contracts: `code` is optional on both submit tools.
+    specs = {name: schema for name, schema, _ in pf_tools.TOOL_SPECS}
+    assert "code" not in specs["proof_submit_lemma"]["parameters"]["required"]
+    assert "code" not in specs["proof_submit_disproof"]["parameters"]["required"]
+
+    # 2. Missing file on disk fails cleanly with FileNotFoundError.
+    with pytest.raises(FileNotFoundError):
+        lp.submit_lemma(project_id="disk-demo", lemma_ref="missing_mod", runner=fr, db_path=pf_db)
+
+    # 3. Explicit empty string `code=""` raises ValueError instead of falling back to disk.
+    with pytest.raises(ValueError):
+        lp.submit_lemma(project_id="disk-demo", lemma_ref="good", code="", runner=fr, db_path=pf_db)
+
+    # 4. Failed axiom audit with code=None keeps the worker's file on disk and removes tainted .olean artifacts.
+    axiom_ok[0] = False
+    res_bad_ax = lp.submit_lemma(project_id="disk-demo", lemma_ref="good", runner=fr, db_path=pf_db)
+    assert res_bad_ax["accepted"] is False and res_bad_ax["stage"] == "axiom_audit"
+    assert good_path.read_text(encoding="utf-8") == good_code
+    assert writes == []
+    assert any("Lemmas/Good" in a for call in rm_calls for a in call)
+
+    # 5. Clean submit_lemma with code=None promotes from disk without rewriting Good.lean.
+    axiom_ok[0] = True
+    rm_calls.clear()
+    res_ok = lp.submit_lemma(project_id="disk-demo", lemma_ref="good", runner=fr, db_path=pf_db)
+    assert res_ok["accepted"] is True and res_ok["stage"] == "proved"
+    assert writes == []
+    assert res_ok["lemma"]["code"] == good_code
+
+    # 6. submit_disproof with code=None runs static guard on the on-disk file before calling lake build.
+    disproof_path = ws / "src" / "Lemmas" / "Disproof.lean"
+    disproof_path.write_text("import Challenge\ntheorem disproof_main : ¬ True := by sorry\n", encoding="utf-8")
+    build_calls.clear()
+    res_static = lp.submit_disproof(
+        project_id="disk-demo",
+        disproof_theorem="disproof_main",
+        runner=fr,
+        db_path=pf_db,
+    )
+    assert res_static["accepted"] is False and res_static["stage"] == "static_guard"
+    assert build_calls == []
+
+    # 7. submit_disproof with code=None on failed contradiction bridge keeps file on disk and strips .olean artifacts.
+    disproof_code = "import Challenge\ntheorem disproof_main : ¬ True := fun _ => False.elim undefined\n"
+    disproof_path.write_text(disproof_code, encoding="utf-8")
+    axiom_ok[0] = False
+    rm_calls.clear()
+    res_dp_bad = lp.submit_disproof(
+        project_id="disk-demo",
+        disproof_theorem="disproof_main",
+        runner=fr,
+        db_path=pf_db,
+    )
+    assert res_dp_bad["accepted"] is False and res_dp_bad["stage"] == "contradiction_bridge"
+    assert disproof_path.read_text(encoding="utf-8") == disproof_code
+    assert any("Lemmas/Disproof" in a for call in rm_calls for a in call)
+
+    # 8. submit_disproof with code=None succeeds cleanly from disk without rewriting Disproof.lean.
+    axiom_ok[0] = True
+    writes.clear()
+    res_dp_ok = lp.submit_disproof(
+        project_id="disk-demo",
+        disproof_theorem="disproof_main",
+        runner=fr,
+        db_path=pf_db,
+    )
+    assert res_dp_ok["accepted"] is True and res_dp_ok["stage"] == "disproved"
+    assert str(disproof_path) not in writes
+
+    # 9. Non-tainted code=None failure (typo / timeout) preserves a pre-existing valid .olean,
+    #    while cleanup OSError never masks TimeoutExpired or bypasses structured rejection.
+    good_olean = ws / ".lake" / "build" / "lib" / "lean" / "Lemmas" / "Good.olean"
+    good_olean.parent.mkdir(parents=True, exist_ok=True)
+    good_olean.write_bytes(b"valid-olean")
+    rm_calls.clear()
+    orig_run_bash = fr.run_bash
+
+    def _typo_audit_bash(script, args=None, cwd=None, stdin_text=None, timeout=10):
+        if "lake env lean --stdin" in script:
+            return (1, "", "error: unknown identifier '_root_.good'")
+        return orig_run_bash(script, args=args, cwd=cwd, stdin_text=stdin_text, timeout=timeout)
+
+    fr.run_bash = _typo_audit_bash
+    res_typo = lp.submit_lemma(project_id="disk-demo", lemma_ref="good", runner=fr, db_path=pf_db)
+    assert res_typo["accepted"] is False and res_typo["stage"] == "axiom_audit"
+    assert rm_calls == []
+
+    def _timeout_and_rm_fail_bash(script, args=None, cwd=None, stdin_text=None, timeout=10):
+        if "rm -f --" in script:
+            raise OSError("cleanup io error")
+        if "lake env lean --stdin" in script:
+            raise TimeoutError("audit timed out")
+        return orig_run_bash(script, args=args, cwd=cwd, stdin_text=stdin_text, timeout=timeout)
+
+    # With a prior .olean, timeout preserves it; without a prior .olean, cleanup OSError must not mask TimeoutError.
+    fr.run_bash = _timeout_and_rm_fail_bash
+    with pytest.raises(TimeoutError, match="audit timed out"):
+        lp.submit_lemma(project_id="disk-demo", lemma_ref="good", runner=fr, db_path=pf_db)
+    good_olean.unlink()
+    with pytest.raises(TimeoutError, match="audit timed out"):
+        lp.submit_lemma(project_id="disk-demo", lemma_ref="good", runner=fr, db_path=pf_db)
+
+    # Cleanup OSError on tainted axiom rejection still returns structured rejection and records attempt.
+    def _tainted_and_rm_fail_bash(script, args=None, cwd=None, stdin_text=None, timeout=10):
+        if "rm -f --" in script:
+            raise OSError("cleanup io error")
+        if "lake env lean --stdin" in script:
+            return (0, "'good' depends on axioms: [sorryAx]\n", "")
+        return orig_run_bash(script, args=args, cwd=cwd, stdin_text=stdin_text, timeout=timeout)
+
+    fr.run_bash = _tainted_and_rm_fail_bash
+    res_rm_err = lp.submit_lemma(project_id="disk-demo", lemma_ref="good", runner=fr, db_path=pf_db)
+    assert res_rm_err["accepted"] is False and res_rm_err["stage"] == "axiom_audit"
+    fr.run_bash = orig_run_bash
+
+    # 10. Non-string `code` is rejected explicitly without coercing to str or writing to disk.
+    writes.clear()
+    with pytest.raises(TypeError, match="must be a string"):
+        lp.submit_lemma(project_id="disk-demo", lemma_ref="good", code=123, runner=fr, db_path=pf_db)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must be a string"):
+        lp.submit_disproof(project_id="disk-demo", disproof_theorem="disproof_main", code=123, runner=fr, db_path=pf_db)  # type: ignore[arg-type]
+    assert writes == []
+
+    # 11. Tool handlers route omitted `code` -> None, preserve `code=""`, and reject non-string `code`.
+    seen_calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(pf_tools, "submit_lemma", lambda **kw: (seen_calls.append(("lemma", kw["code"])), {"ok": True})[1])
+    monkeypatch.setattr(pf_tools, "submit_disproof", lambda **kw: (seen_calls.append(("disproof", kw["code"])), {"ok": True})[1])
+    out1 = json.loads(pf_tools._handle_submit_lemma({"project_id": "disk-demo", "lemma": "good"}))
+    out2 = json.loads(pf_tools._handle_submit_lemma({"project_id": "disk-demo", "lemma": "good", "code": ""}))
+    out3 = json.loads(pf_tools._handle_submit_disproof({"project_id": "disk-demo", "disproof_theorem": "disproof_main"}))
+    out4 = json.loads(pf_tools._handle_submit_lemma({"project_id": "disk-demo", "lemma": "good", "code": 123}))
+    out5 = json.loads(pf_tools._handle_submit_disproof({"project_id": "disk-demo", "disproof_theorem": "disproof_main", "code": 123}))
+    assert out1["ok"] is True and out2["ok"] is True and out3["ok"] is True
+    assert "must be a string" in out4["error"]
+    assert "must be a string" in out5["error"]
+    assert seen_calls == [("lemma", None), ("lemma", ""), ("disproof", None)]

@@ -388,6 +388,37 @@ def _snapshot_file(r: LeanRunner, full_path: str) -> tuple[bool, Optional[str]]:
     return True, None
 
 
+def _module_has_olean(r: LeanRunner, ws: str, module_name: str) -> bool:
+    """Return True if a compiled ``.olean`` for ``module_name`` already exists in ``ws``."""
+    mod_rel = module_name.replace(".", "/")
+    try:
+        return bool(
+            r.path_exists(f"{ws}/.lake/build/lib/lean/{mod_rel}.olean")
+            or r.path_exists(f"{ws}/.lake/build/lib/{mod_rel}.olean")
+        )
+    except Exception:
+        return False
+
+
+def _remove_module_artifacts(r: LeanRunner, ws: str, module_name: str) -> None:
+    """Best-effort removal of compiled Lake artifacts for ``module_name`` so a tainted build never leaks an .olean."""
+    mod_rel = module_name.replace(".", "/")
+    try:
+        r.run_bash(
+            'rm -f -- '
+            '"$1/.lake/build/lib/lean/${2}.olean" "$1/.lake/build/lib/lean/${2}.olean.hash" '
+            '"$1/.lake/build/lib/lean/${2}.olean.server" "$1/.lake/build/lib/lean/${2}.olean.private" '
+            '"$1/.lake/build/lib/lean/${2}.ilean" "$1/.lake/build/lib/lean/${2}.ilean.hash" '
+            '"$1/.lake/build/lib/lean/${2}.trace" '
+            '"$1/.lake/build/ir/${2}.c" "$1/.lake/build/ir/${2}.c.hash" "$1/.lake/build/ir/${2}.setup.json" '
+            '"$1/.lake/build/lib/${2}.olean" "$1/.lake/build/lib/${2}.ilean"',
+            args=[ws, mod_rel],
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
 def _restore_file(
     r: LeanRunner,
     ws: str,
@@ -416,18 +447,7 @@ def _restore_file(
             else:
                 r.run_bash('rm -f -- "$1"', args=[full_path], timeout=15)
             if rebuild_olean:
-                mod_rel = module_name.replace(".", "/")
-                r.run_bash(
-                    'rm -f -- '
-                    '"$1/.lake/build/lib/lean/${2}.olean" "$1/.lake/build/lib/lean/${2}.olean.hash" '
-                    '"$1/.lake/build/lib/lean/${2}.olean.server" "$1/.lake/build/lib/lean/${2}.olean.private" '
-                    '"$1/.lake/build/lib/lean/${2}.ilean" "$1/.lake/build/lib/lean/${2}.ilean.hash" '
-                    '"$1/.lake/build/lib/lean/${2}.trace" '
-                    '"$1/.lake/build/ir/${2}.c" "$1/.lake/build/ir/${2}.c.hash" "$1/.lake/build/ir/${2}.setup.json" '
-                    '"$1/.lake/build/lib/${2}.olean" "$1/.lake/build/lib/${2}.ilean"',
-                    args=[ws, mod_rel],
-                    timeout=15,
-                )
+                _remove_module_artifacts(r, ws, module_name)
     except Exception:
         logger.debug("Rollback cleanup failed for %s", full_path, exc_info=True)
 
@@ -614,17 +634,43 @@ def compile_blueprint(
     }
 
 
+def _resolve_submission_code(
+    *,
+    code: Optional[str],
+    rel_path: str,
+    full_path: str,
+    prev_existed: bool,
+    prev_content: Optional[str],
+) -> str:
+    """Resolve submission source from explicit ``code`` or the locked on-disk snapshot."""
+    if code is None:
+        if not prev_existed:
+            raise FileNotFoundError(
+                f"Cannot submit {rel_path}: `code` was omitted and {full_path} does not exist."
+            )
+        if prev_content is None:
+            raise OSError(f"Cannot submit {rel_path}: failed to read existing file {full_path}.")
+        resolved = prev_content
+    else:
+        if not isinstance(code, str):
+            raise TypeError(f"`code` must be a string when provided (got {type(code).__name__}).")
+        resolved = code
+    if not resolved.strip():
+        raise ValueError(f"Cannot submit empty Lean module for {rel_path}.")
+    return resolved
+
+
 def submit_lemma(
     *,
     project_id: str,
     lemma_ref: str,
-    code: str,
+    code: Optional[str] = None,
     module_path: Optional[str] = None,
     worker_id: str = "",
     runner: Optional[LeanRunner] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Write a lemma under src/, run ``lake build`` and ``#print axioms``, and promote only if clean."""
+    """Write (or read from disk when ``code`` is omitted) a lemma under src/, run ``lake build`` and ``#print axioms``, and promote only if clean."""
     proj = store.get_project(project_id, db_path=db_path)
     if not proj:
         raise KeyError(f"Project {project_id!r} not found.")
@@ -639,6 +685,7 @@ def submit_lemma(
     ws = proj["workspace_path"].rstrip("/")
     full_path = f"{ws}/{rel_path}"
     fq_decl = decl_name.removeprefix("_root_.")
+    wrote_file = code is not None
     # Snapshot, build, and axiom-audit atomically under the workspace lock so parallel workers
     # never race on the module or inherit a broken / axiom-tainted file or .olean on rejection.
     t0 = time.monotonic()
@@ -650,9 +697,18 @@ def submit_lemma(
     disallowed: list[str] = []
     with _workspace_build_lock(ws):
         prev_existed, prev_content = _snapshot_file(r, full_path)
+        resolved_code = _resolve_submission_code(
+            code=code,
+            rel_path=rel_path,
+            full_path=full_path,
+            prev_existed=prev_existed,
+            prev_content=prev_content,
+        )
+        had_prior_olean = False if wrote_file else _module_has_olean(r, ws, module_name)
         built_ok = False
         try:
-            r.write_text(full_path, code.rstrip() + "\n")
+            if wrote_file:
+                r.write_text(full_path, resolved_code.rstrip() + "\n")
             rc_build, out_build, err_build = _run_locked_lake_build(
                 r,
                 ws,
@@ -660,7 +716,8 @@ def submit_lemma(
                 timeout=max(r.config.default_timeout_seconds, 180),
             )
             if rc_build != 0:
-                _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=False)
+                if wrote_file:
+                    _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=False)
             else:
                 built_ok = True
                 audit_src = f"import {module_name}\n#print axioms _root_.{fq_decl}\n"
@@ -674,9 +731,15 @@ def submit_lemma(
                 recognized, axioms = parse_print_axioms(combined_ax, decl_name=fq_decl)
                 disallowed = [a for a in axioms if a not in store.STANDARD_AXIOMS]
                 if rc_ax != 0 or not recognized or disallowed:
-                    _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=True)
+                    if wrote_file:
+                        _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=True)
+                    elif disallowed or not had_prior_olean:
+                        _remove_module_artifacts(r, ws, module_name)
         except BaseException:
-            _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=built_ok)
+            if wrote_file:
+                _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=built_ok)
+            elif built_ok and not had_prior_olean:
+                _remove_module_artifacts(r, ws, module_name)
             raise
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     combined_build = (out_build + "\n" + err_build).strip()
@@ -690,7 +753,7 @@ def submit_lemma(
             worker_id=worker_id,
             error_count=1,
             duration_ms=elapsed_ms,
-            code=code,
+            code=resolved_code,
             db_path=db_path,
         )
         emit_event("lemma.updated", {"project_id": project_id, "lemma_id": lemma["id"]})
@@ -720,7 +783,7 @@ def submit_lemma(
             sorry_count=1 if "sorryAx" in disallowed else 0,
             error_count=1,
             duration_ms=elapsed_ms,
-            code=code,
+            code=resolved_code,
             db_path=db_path,
         )
         emit_event("lemma.updated", {"project_id": project_id, "lemma_id": lemma["id"]})
@@ -742,7 +805,7 @@ def submit_lemma(
     updated = store.mark_lemma_proved(
         project_id=project_id,
         lemma_ref=lemma["id"],
-        code=code.rstrip() + "\n",
+        code=resolved_code.rstrip() + "\n",
         axioms=axioms,
         worker_id=worker_id,
         db_path=db_path,
@@ -755,7 +818,7 @@ def submit_lemma(
         lesson=f"Accepted with axioms: {axioms}",
         worker_id=worker_id,
         duration_ms=elapsed_ms,
-        code=code.rstrip() + "\n",
+        code=resolved_code.rstrip() + "\n",
         db_path=db_path,
     )
     emit_event("lemma.proved", {"project_id": project_id, "lemma_id": lemma["id"], "axioms": axioms})
@@ -771,8 +834,8 @@ def submit_lemma(
 def submit_disproof(
     *,
     project_id: str,
-    code: str,
     disproof_theorem: str,
+    code: Optional[str] = None,
     target_theorem: str = "",
     witness_summary: str = "",
     module_path: str = "src/Lemmas/Disproof.lean",
@@ -784,7 +847,7 @@ def submit_disproof(
 
     Verification is zero-trust against the worker:
       1. Confirms frozen ``Challenge.lean`` SHA-256 is unchanged.
-      2. Builds ``src/Lemmas/Disproof.lean`` under workspace build lock.
+      2. Writes ``module_path`` (or reads it from disk when ``code`` is omitted) and builds it under workspace build lock.
       3. Runs a Lean kernel contradiction bridge checking ``(_root_.<disproof_theorem>) (_root_.<target_theorem>) : False``
          together with ``#print axioms _root_.<disproof_theorem>`` (requiring ONLY ``STANDARD_AXIOMS``, zero ``sorryAx``,
          zero ``native_decide`` / ``Lean.ofReduceBool``).
@@ -822,18 +885,11 @@ def submit_disproof(
             ),
         }
 
-    # Quick pre-check blocking obvious cheat tokens before invoking lake build.
-    if re.search(r"\b(?:sorry|admit|native_decide)\b", code or ""):
-        return {
-            "accepted": False,
-            "stage": "static_guard",
-            "error": "Disproof code contains forbidden token (sorry, admit, or native_decide).",
-        }
-
     ws = proj["workspace_path"].rstrip("/")
     full_path = f"{ws}/{rel_path}"
     fq_disproof = disproof_ident.removeprefix("_root_.")
     fq_target = target_ident.removeprefix("_root_.")
+    wrote_file = code is not None
     t0 = time.monotonic()
     rc_ax = 0
     out_ax = ""
@@ -843,9 +899,25 @@ def submit_disproof(
     disallowed: list[str] = []
     with _workspace_build_lock(ws):
         prev_existed, prev_content = _snapshot_file(r, full_path)
+        resolved_code = _resolve_submission_code(
+            code=code,
+            rel_path=rel_path,
+            full_path=full_path,
+            prev_existed=prev_existed,
+            prev_content=prev_content,
+        )
+        # Quick pre-check blocking obvious cheat tokens before invoking lake build.
+        if re.search(r"\b(?:sorry|admit|native_decide)\b", resolved_code):
+            return {
+                "accepted": False,
+                "stage": "static_guard",
+                "error": "Disproof code contains forbidden token (sorry, admit, or native_decide).",
+            }
+        had_prior_olean = False if wrote_file else _module_has_olean(r, ws, module_name)
         built_ok = False
         try:
-            r.write_text(full_path, code.rstrip() + "\n")
+            if wrote_file:
+                r.write_text(full_path, resolved_code.rstrip() + "\n")
             rc_build, out_build, err_build = _run_locked_lake_build(
                 r,
                 ws,
@@ -853,7 +925,8 @@ def submit_disproof(
                 timeout=max(r.config.default_timeout_seconds, 180),
             )
             if rc_build != 0:
-                _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=False)
+                if wrote_file:
+                    _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=False)
             else:
                 built_ok = True
                 # Kernel contradiction bridge + strict axiom audit on the disproof theorem itself.
@@ -873,9 +946,15 @@ def submit_disproof(
                 recognized, axioms = parse_print_axioms(combined_ax, decl_name=fq_disproof)
                 disallowed = [a for a in axioms if a not in store.STANDARD_AXIOMS]
                 if rc_ax != 0 or not recognized or disallowed:
-                    _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=True)
+                    if wrote_file:
+                        _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=True)
+                    elif disallowed or not had_prior_olean:
+                        _remove_module_artifacts(r, ws, module_name)
         except BaseException:
-            _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=built_ok)
+            if wrote_file:
+                _restore_file(r, ws, full_path, module_name, prev_existed, prev_content, rebuild_olean=built_ok)
+            elif built_ok and not had_prior_olean:
+                _remove_module_artifacts(r, ws, module_name)
             raise
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     combined_build = (out_build + "\n" + err_build).strip()
@@ -908,7 +987,7 @@ def submit_disproof(
     try:
         disproof_sha = r.file_sha256(full_path)
     except Exception:
-        disproof_sha = hashlib.sha256((code.rstrip() + "\n").encode("utf-8")).hexdigest()
+        disproof_sha = hashlib.sha256((resolved_code.rstrip() + "\n").encode("utf-8")).hexdigest()
     safe_ident_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", disproof_ident)
     log_path = f"{ws}/logs/disproof-{safe_ident_slug}.log"
     receipt_text = (
@@ -946,7 +1025,6 @@ def submit_disproof(
         output_tail=receipt_text[-4000:],
         db_path=db_path,
     )
-
     get_lsp_pool().reset_workspace(ws)
     detail = store.mark_project_disproved(
         project_id=project_id,
@@ -955,7 +1033,7 @@ def submit_disproof(
         module_path=rel_path,
         witness_summary=witness_summary,
         axioms=axioms,
-        code=code.rstrip() + "\n",
+        code=resolved_code.rstrip() + "\n",
         worker_id=worker_id,
         db_path=db_path,
     )
