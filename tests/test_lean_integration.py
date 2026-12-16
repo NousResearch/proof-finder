@@ -267,3 +267,352 @@ def test_math_python_sandbox_and_math_stack(pf_pkg):
     )
     assert to_res["ok"] is False
     assert to_res["timed_out"] is True
+
+
+# --- Kernel-replay audit on core-only workspaces (real toolchain; no Mathlib, no network) ----------------------------
+
+_CORE_LAKEFILE = (
+    'name = "pfcore"\n'
+    'defaultTargets = ["Lemmas"]\n'
+    "\n"
+    "[[lean_lib]]\n"
+    'name = "Lemmas"\n'
+    'srcDir = "src"\n'
+    'globs = ["Lemmas.+"]\n'
+    "\n"
+    "[[lean_lib]]\n"
+    'name = "Challenge"\n'
+)
+
+
+def _core_workspace(tmp_path, pf_pkg, pf_db, *, project_id, challenge, lemmas, files=None):
+    """A core-only Lake workspace registered as a project. Fixtures are written as exact UTF-8 / LF bytes."""
+    import hashlib
+    import os
+
+    if os.name != "posix":
+        pytest.skip("core-only local workspace tests require a POSIX host")
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    lp = importlib.import_module(f"{pf_pkg}.lean_project")
+    store = importlib.import_module(f"{pf_pkg}.store")
+    runner = runner_mod.LeanRunner(runner_mod.RunnerConfig(mode="local", default_timeout_seconds=25))
+    rc, out, _ = runner.run_bash("lean --version", timeout=20)
+    if rc != 0:
+        pytest.skip("Lean toolchain unavailable")
+    problem = lp._lean_version_problem(out)
+    if problem:
+        pytest.skip(problem)
+    ws = tmp_path.resolve() / project_id
+    (ws / "src" / "Lemmas").mkdir(parents=True)
+    (ws / "lakefile.toml").write_bytes(_CORE_LAKEFILE.encode("utf-8"))
+    ch_bytes = challenge.encode("utf-8")
+    (ws / "Challenge.lean").write_bytes(ch_bytes)
+    for rel, text in (files or {}).items():
+        (ws / rel).write_bytes(text.encode("utf-8"))
+    store.create_project(
+        project_id=project_id,
+        title=project_id,
+        description="",
+        workspace_path=str(ws),
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256=hashlib.sha256(ch_bytes).hexdigest(),
+        theorem_names=[lem["name"] for lem in lemmas],
+        root_lemmas=lemmas,
+        db_path=pf_db,
+    )
+    return runner, lp, store, ws
+
+
+def test_core_kernel_replay_accepts_benign_lemma(pf_db, pf_pkg, tmp_path):
+    runner, lp, store, _ = _core_workspace(
+        tmp_path, pf_pkg, pf_db,
+        project_id="core-accept",
+        challenge="theorem pf_small_comm : (2 : Nat) + 3 = 3 + 2 := by sorry\n",
+        lemmas=[{"name": "pf_small_comm", "module_path": "src/Lemmas/Small.lean",
+                 "statement": "theorem pf_small_comm : (2 : Nat) + 3 = 3 + 2"}],
+    )
+    res = lp.submit_lemma(
+        project_id="core-accept",
+        lemma_ref="pf_small_comm",
+        code="theorem pf_small_comm : (2 : Nat) + 3 = 3 + 2 := Nat.add_comm 2 3\n",
+        runner=runner,
+        db_path=pf_db,
+    )
+    assert res["accepted"] is True, res
+    assert set(res["axioms"]) <= set(store.STANDARD_AXIOMS)
+    assert store.resolve_lemma("core-accept", "pf_small_comm", db_path=pf_db)["status"] == "proved"
+
+
+def test_core_kernel_replay_rejects_class_declaration_as_lemma(pf_db, pf_pkg, tmp_path):
+    """A ``class`` compiled under the registered lemma name is not a theorem or definition: rejected at the audit."""
+    runner, lp, store, ws = _core_workspace(
+        tmp_path, pf_pkg, pf_db,
+        project_id="core-class",
+        challenge="theorem pf_not_a_class : True := by sorry\n",
+        lemmas=[{"name": "pf_not_a_class", "module_path": "src/Lemmas/NotAClass.lean",
+                 "statement": "theorem pf_not_a_class : True"}],
+    )
+    res = lp.submit_lemma(
+        project_id="core-class",
+        lemma_ref="pf_not_a_class",
+        code="class pf_not_a_class where\n  x : Nat\n",
+        runner=runner,
+        db_path=pf_db,
+    )
+    assert res["accepted"] is False and res["stage"] == "axiom_audit", res
+    assert "not a theorem or definition" in res["output"]
+    assert store.resolve_lemma("core-class", "pf_not_a_class", db_path=pf_db)["status"] != "proved"
+    assert not (ws / "src" / "Lemmas" / "NotAClass.lean").exists()
+
+
+def test_core_module_rollback_removes_all_lean_artifacts(pf_db, pf_pkg, tmp_path):
+    """A ``module``-system lemma that compiles but declares its own axiom is rejected at the audit with no prior
+    source: the source and EVERY compiled artifact of the module (incl. ``.olean.server.hash`` / ``.ir*``) are gone."""
+    runner, lp, store, ws = _core_workspace(
+        tmp_path, pf_pkg, pf_db,
+        project_id="core-mod-rollback",
+        challenge="theorem mod_lem : True := by sorry\n",
+        lemmas=[{"name": "mod_lem", "module_path": "src/Lemmas/ModLem.lean", "statement": "theorem mod_lem : True"}],
+    )
+    res = lp.submit_lemma(
+        project_id="core-mod-rollback",
+        lemma_ref="mod_lem",
+        code="module\npublic axiom bad_mod_ax : True\npublic theorem mod_lem : True := bad_mod_ax\n",
+        runner=runner,
+        db_path=pf_db,
+    )
+    assert res["accepted"] is False and res["stage"] == "axiom_audit", res
+    assert not (ws / "src" / "Lemmas" / "ModLem.lean").exists()
+    leftovers = sorted(str(p.relative_to(ws)) for p in (ws / ".lake" / "build").rglob("ModLem.*"))
+    assert leftovers == [], leftovers
+
+
+def test_core_typing_failure_is_rejected_at_build(pf_db, pf_pkg, tmp_path):
+    runner, lp, store, ws = _core_workspace(
+        tmp_path, pf_pkg, pf_db,
+        project_id="core-typing",
+        challenge="theorem pf_one_eq : (1 : Nat) = 1 := by sorry\n",
+        lemmas=[{"name": "pf_one_eq", "module_path": "src/Lemmas/One.lean", "statement": "theorem pf_one_eq : (1 : Nat) = 1"}],
+    )
+    res = lp.submit_lemma(
+        project_id="core-typing",
+        lemma_ref="pf_one_eq",
+        code="theorem pf_one_eq : (1 : Nat) = 1 := (rfl : (1 : Nat) = 2)\n",
+        runner=runner,
+        db_path=pf_db,
+    )
+    assert res["accepted"] is False and res["stage"] == "lake_build"
+    assert "error" in res["output"]
+    assert not (ws / "src" / "Lemmas" / "One.lean").exists()
+    assert store.resolve_lemma("core-typing", "pf_one_eq", db_path=pf_db)["status"] != "proved"
+
+
+def test_core_kernel_replay_import_visibility_and_mixed_import_all(pf_db, pf_pkg, tmp_path):
+    """A workspace import closure that imports one trusted module both publicly and with ``import all``."""
+    imp_a = (
+        "module\n"
+        "\n"
+        "public import Init.Data.Nat.Basic\n"
+        "\n"
+        "public section\n"
+        "\n"
+        "theorem pfImpA : (2 : Nat) + 2 = 4 := rfl\n"
+        "\n"
+        "end\n"
+    )
+    runner, lp, store, _ = _core_workspace(
+        tmp_path, pf_pkg, pf_db,
+        project_id="core-imports",
+        challenge="theorem pfImpB : (2 : Nat) + 2 = 4 := by sorry\n",
+        lemmas=[{"name": "pfImpB", "module_path": "src/Lemmas/ImpB.lean", "statement": "theorem pfImpB : (2 : Nat) + 2 = 4"}],
+        files={"src/Lemmas/ImpA.lean": imp_a},
+    )
+    imp_b = (
+        "module\n"
+        "\n"
+        "import all Init.Data.Nat.Basic\n"
+        "public import Lemmas.ImpA\n"
+        "\n"
+        "public section\n"
+        "\n"
+        "theorem pfImpB : (2 : Nat) + 2 = 4 := pfImpA\n"
+        "\n"
+        "end\n"
+    )
+    res = lp.submit_lemma(project_id="core-imports", lemma_ref="pfImpB", code=imp_b, runner=runner, db_path=pf_db)
+    assert res["accepted"] is True, res
+    assert set(res["axioms"]) <= set(store.STANDARD_AXIOMS)
+
+
+def test_core_disproof_bridge_respects_instance_priorities(pf_db, pf_pkg, tmp_path):
+    """The bridge's instance argument is resolved by ordinary Lean elaboration with the real instance priorities:
+    only the high-priority instance (declared FIRST, so declaration order alone would pick the other) admits the
+    workspace ``PfIsZero`` instance the disproof needs. The proposed term is then kernel-replayed."""
+    challenge = (
+        "class PfVal where\n"
+        "  val : Nat\n"
+        "\n"
+        "instance (priority := high) pfValHigh : PfVal := ⟨0⟩\n"
+        "instance (priority := low) pfValLow : PfVal := ⟨1⟩\n"
+        "\n"
+        "theorem pf_all_one : ∀ n : Nat, n = 1 := by sorry\n"
+    )
+    runner, lp, store, _ = _core_workspace(
+        tmp_path, pf_pkg, pf_db,
+        project_id="core-disproof",
+        challenge=challenge,
+        lemmas=[{"name": "pf_all_one", "module_path": "src/Main.lean", "statement": "theorem pf_all_one : ∀ n : Nat, n = 1"}],
+    )
+    disproof = (
+        "import Challenge\n"
+        "\n"
+        "class PfIsZero (p : PfVal) : Prop where\n"
+        "  zero : p.val = 0\n"
+        "\n"
+        "instance : PfIsZero pfValHigh := ⟨rfl⟩\n"
+        "\n"
+        "theorem pf_refute [p : PfVal] [PfIsZero p] (h : ∀ n : Nat, n = 1) : False :=\n"
+        "  absurd (h 0) (by decide)\n"
+    )
+    res = lp.submit_disproof(
+        project_id="core-disproof",
+        code=disproof,
+        disproof_theorem="pf_refute",
+        target_theorem="pf_all_one",
+        runner=runner,
+        db_path=pf_db,
+    )
+    assert res["accepted"] is True, res
+    assert set(res["axioms"]) <= set(store.STANDARD_AXIOMS)
+    assert store.get_project("core-disproof", db_path=pf_db)["status"] == "disproved"
+
+
+def test_core_disproof_bridge_fills_trailing_default_argument(pf_db, pf_pkg, tmp_path):
+    """A disproof with an ordinary trailing default argument ``(k : Nat := 0)``: Lean's elaborator fills it in the
+    bridge module, and the resulting term is accepted only after kernel replay."""
+    runner, lp, store, ws = _core_workspace(
+        tmp_path, pf_pkg, pf_db,
+        project_id="core-default",
+        challenge="theorem pf_all_one_d : ∀ n : Nat, n = 1 := by sorry\n",
+        lemmas=[{"name": "pf_all_one_d", "module_path": "src/Main.lean",
+                 "statement": "theorem pf_all_one_d : ∀ n : Nat, n = 1"}],
+    )
+    disproof = (
+        "import Challenge\n"
+        "\n"
+        "theorem pf_refute_d (h : ∀ n : Nat, n = 1) (k : Nat := 0) : False := by\n"
+        "  have h1 := h k\n"
+        "  have h2 := h (k + 1)\n"
+        "  omega\n"
+    )
+    res = lp.submit_disproof(
+        project_id="core-default",
+        code=disproof,
+        disproof_theorem="pf_refute_d",
+        target_theorem="pf_all_one_d",
+        runner=runner,
+        db_path=pf_db,
+    )
+    assert res["accepted"] is True, res
+    assert set(res["axioms"]) <= set(store.STANDARD_AXIOMS)
+    assert not list((ws / "src" / "Lemmas").glob("PfBridge*.lean"))
+
+
+@pytest.mark.parametrize(
+    ("target", "statement", "disproof"),
+    [
+        # A quantified arithmetic claim refuted by the specific counterexample n = 2.
+        (
+            "pf_succ_ne_three",
+            "∀ n : Nat, n + 1 ≠ 3",
+            "theorem pf_cex : ¬ ∀ n : Nat, n + 1 ≠ 3 := fun h => h 2 rfl\n",
+        ),
+        # A universe-polymorphic, type-generic claim refuted at one instance (α := Nat, so u := 0).
+        (
+            "pf_lists_short",
+            "∀ {α : Type u} (l : List α), l.length < 2",
+            "theorem pf_cex (h : ∀ {α : Type} (l : List α), l.length < 2) : False :=\n"
+            "  absurd (h [(0 : Nat), 1, 2]) (by decide)\n",
+        ),
+    ],
+)
+def test_core_disproof_refutes_the_authentic_statement(pf_db, pf_pkg, tmp_path, target, statement, disproof):
+    """The disproof is applied to a fresh hypothesis of the target's statement and kernel-checked as ``P → False``."""
+    runner, lp, store, ws = _core_workspace(
+        tmp_path, pf_pkg, pf_db,
+        project_id="core-refute",
+        challenge=f"universe u\n\ntheorem {target} : {statement} := by sorry\n",
+        lemmas=[{"name": target, "module_path": "src/Main.lean", "statement": f"theorem {target} : {statement}"}],
+    )
+    res = lp.submit_disproof(
+        project_id="core-refute", code="import Challenge\n\n" + disproof, disproof_theorem="pf_cex",
+        target_theorem=target, runner=runner, db_path=pf_db,
+    )
+    assert res["accepted"] is True, res
+    assert set(res["axioms"]) <= set(store.STANDARD_AXIOMS)
+    assert store.get_project("core-refute", db_path=pf_db)["status"] == "disproved"
+    assert not list((ws / "src" / "Lemmas").glob("PfBridge*.lean"))
+
+
+@pytest.mark.parametrize(
+    ("target", "statement", "disproof"),
+    [
+        # A correct refutation of a DIFFERENT statement.
+        (
+            "pf_all_pos",
+            "∀ n : Nat, 0 < n",
+            "theorem pf_other : ¬ ∀ n : Nat, n < 5 := fun h => absurd (h 5) (by decide)\n",
+        ),
+        # The statement carries a false assumption, so it holds vacuously; refuting only its conclusion is not a
+        # refutation of the statement.
+        (
+            "pf_vacuous",
+            "(1 : Nat) = 2 → ∀ n : Nat, n = 0",
+            "theorem pf_other : ¬ ∀ n : Nat, n = 0 := fun h => absurd (h 1) (by decide)\n",
+        ),
+    ],
+)
+def test_core_disproof_of_another_statement_is_rejected(pf_db, pf_pkg, tmp_path, target, statement, disproof):
+    runner, lp, store, ws = _core_workspace(
+        tmp_path, pf_pkg, pf_db,
+        project_id="core-mismatch",
+        challenge=f"theorem {target} : {statement} := by sorry\n",
+        lemmas=[{"name": target, "module_path": "src/Main.lean", "statement": f"theorem {target} : {statement}"}],
+    )
+    res = lp.submit_disproof(
+        project_id="core-mismatch", code="import Challenge\n\n" + disproof, disproof_theorem="pf_other",
+        target_theorem=target, runner=runner, db_path=pf_db,
+    )
+    assert res["accepted"] is False and res["stage"] == "contradiction_bridge", res
+    assert "does not elaborate" in res["output"]
+    assert store.get_project("core-mismatch", db_path=pf_db)["status"] != "disproved"
+    assert not (ws / "src" / "Lemmas" / "Disproof.lean").exists()
+    assert not list((ws / "src" / "Lemmas").glob("PfBridge*.lean"))
+
+
+def test_core_disproof_challenge_declared_statement_axiom_is_not_exempted(pf_db, pf_pkg, tmp_path):
+    """The statement needs an axiom that Challenge itself declares. The refutation is genuine, but the documented
+    policy admits standard axioms only, so the axiom is reported, classified as a statement axiom, and rejected."""
+    challenge = "axiom pfBound : Nat\n\ntheorem pf_below_bound : ∀ n : Nat, n < pfBound := by sorry\n"
+    runner, lp, store, _ = _core_workspace(
+        tmp_path, pf_pkg, pf_db,
+        project_id="core-stmt-axiom",
+        challenge=challenge,
+        lemmas=[{"name": "pf_below_bound", "module_path": "src/Main.lean",
+                 "statement": "theorem pf_below_bound : ∀ n : Nat, n < pfBound"}],
+    )
+    disproof = (
+        "import Challenge\n"
+        "\n"
+        "theorem pf_bound_refute (h : ∀ n : Nat, n < pfBound) : False :=\n"
+        "  Nat.lt_irrefl _ (h pfBound)\n"
+    )
+    res = lp.submit_disproof(
+        project_id="core-stmt-axiom", code=disproof, disproof_theorem="pf_bound_refute",
+        target_theorem="pf_below_bound", runner=runner, db_path=pf_db,
+    )
+    assert res["accepted"] is False and res["stage"] == "contradiction_bridge", res
+    assert "pfBound" in res["disallowed_axioms"]
+    assert "declared by Challenge itself" in res["output"] and "not exempted" in res["output"]
+    assert store.get_project("core-stmt-axiom", db_path=pf_db)["status"] != "disproved"
