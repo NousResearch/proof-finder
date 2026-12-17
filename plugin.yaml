@@ -71,6 +71,26 @@ config_schema:
     type: int
     default: 7200
     description: "Timeout in seconds for asynchronous lake comparator verification runs (paranoid runs allow at least 14400s)."
+  sandbox_allow_unsandboxed:
+    type: bool
+    default: false
+    description: "Run math_python in a plain subprocess when bubblewrap cannot build the namespace (bubblewrap is Linux-only, so macOS always needs this). Fail-closed by default: without it math_python refuses instead of running model-written code unisolated."
+  sandbox_mask:
+    type: str
+    default: ""
+    description: "Colon-separated directories outside the home directory to hide from math_python (mounted agent state, shared caches, CI credential mounts)."
+  sandbox_sockets:
+    type: str
+    default: ""
+    description: "Extra container runtime socket paths to mask (colon-separated), for rootless Podman or non-standard Docker socket locations."
+  sandbox_python:
+    type: str
+    default: ""
+    description: "Interpreter for math_python when the workspace venv is not usable (e.g. /usr/bin/python3). Its venv and prefix are mounted read-only inside the sandbox instead of being skipped."
+  sandbox_threads:
+    type: int
+    default: 4
+    description: "OPENBLAS/OMP thread cap inside the sandbox; high-core hosts otherwise blow the 4 GB RLIMIT_AS with a single large numpy matmul."
   paper_author_name:
     type: str
     default: "Hermes Agent"

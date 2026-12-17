@@ -40,9 +40,15 @@ Overview of the four-phase discovery pipeline, verification gates, and isolation
 
 ## Sandboxing and blind mode
 
-- **`math_python` sandbox:** Runs inside `bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --unshare-net --die-with-parent`
-  on Linux/WSL so experiments cannot modify host files or access the network. On hosts without
-  `bwrap` (such as macOS), it falls back to a temporary working directory subprocess.
+- **`math_python` sandbox:** Runs inside `bwrap` on Linux/WSL with a read-only root, a masked
+  home directory (only the workspace root is re-bound), masked `/root`, `/run/user/<uid>` and
+  container daemon sockets, an allowlisted environment (host variables holding `.env` secrets
+  stay out of `os.environ`), an empty `/proc` in its own PID namespace, no network, and capped
+  memory, CPU, file size and BLAS threads. `sandbox_mask` hides extra directories outside
+  `$HOME`; an entry equal to the workspace root or inside it is refused rather than ignored.
+  On hosts without `bwrap` (such as macOS) it refuses to run unless
+  `sandbox_allow_unsandboxed` is enabled in the plugin settings, in which case it uses a
+  temporary working directory subprocess with the same environment allowlist.
 - **Blind mode (`blind=True`):** Enforced via Hermes's `pre_tool_call` hook keyed on
   `HERMES_KANBAN_TASK`, blocking `web_*`, `browser_*`, and network shell/code calls for blind
   campaign tasks and their subagents, and omitting `project.description` from worker prompts so
