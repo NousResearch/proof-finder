@@ -196,7 +196,12 @@ def test_socket_masking_resolves_symlinked_paths_once(tmp_path, monkeypatch, pf_
 
     assert result["ok"] is True, result
     argv = log.read_text(encoding="utf-8").splitlines()
-    assert _masked_destinations(argv) == [str(real_dir / "docker.sock")], _masked_destinations(argv)
+    dest = _masked_destinations(argv)
+    target = str(real_dir / "docker.sock")
+    # The host may also carry a real /run/docker.sock (GitHub runners do), so only assert on
+    # the socket under test: its real path is masked exactly once and the symlinked path never.
+    assert dest.count(target) == 1, dest
+    assert str(link / "docker.sock") not in dest, dest
 
 
 @local_bash
