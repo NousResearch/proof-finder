@@ -1,6 +1,6 @@
 # Tools and API reference
 
-Summary of the 16 agent tools, bundled worker skill, and Desktop/Gateway HTTP routes registered
+Summary of the 17 agent tools, bundled worker skill, and Desktop/Gateway HTTP routes registered
 by `proof-finder`.
 
 ## Agent tools
@@ -23,7 +23,7 @@ by `proof-finder`.
 | `proof_submit_lemma` | Write a proved module under `src/`, run locked `lake build` and `#print axioms`, and promote if clean |
 | `proof_submit_disproof` | Submit a formal Lean 4 counterexample/negation verified by a kernel contradiction bridge |
 | `proof_verify` | Start or poll an asynchronous `lake comparator` (`plain` or `paranoid`) verification run |
-| `proof_export_mathlib` | Export a proved lemma as a Mathlib contribution bundle (Lean file + provenance JSON + PR body with the AI-disclosure block); refuses on `sorry`, foreign axioms, unverified or badly named results |
+| `proof_export_mathlib` | Export a proved lemma from the verified workspace files as a Mathlib contribution bundle (Lean file + provenance JSON + PR body with the AI-disclosure block); elaborates and `#print axioms`-audits the emitted Lean with `lake env lean`, type-checks each declaration against its recorded statement, and refuses on `sorry`, foreign axioms, hash mismatches, unverified or badly named results |
 
 ## Bundled skill and UI surfaces
 

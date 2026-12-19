@@ -1,21 +1,25 @@
 """Mathlib export: turn a kernel-verified proof into a contribution bundle.
 
 Mathlib requires authors to disclose AI assistance, and reviewers reject proofs that do not look
-hand-written. This module closes that gap: it collects the durable provenance that the ledger
-already holds (who proved what, with which model, which attempts failed, which kernel accepted the
-result), states the checks that a mergeable contribution must pass, and writes a bundle:
+hand-written. This module closes that gap from the artifacts the verification gate actually
+checked: the Lean source files on disk in the project workspace.
 
-* ``<Name>.lean`` — copyright header, module docstring, imports, docstring, and the declaration
-  together with every lemma its proof depends on (dependencies first).
-* ``<Name>.provenance.json`` — machine-readable record of every exported declaration.
+* ``<Name>.lean`` — copyright header, module docstring, imports, docstring, and the verified
+  workspace modules the target imports (dependencies first), rewritten as one standalone file.
+* ``<Name>.provenance.json`` — machine-readable record of every exported declaration, module hash
+  and attempt.
 * ``PR_DESCRIPTION.md`` — the pull-request body, including the AI-disclosure block.
 
-A bundle is only written when the hard gates pass, and the gates are per declaration: a dependency
-with an empty proof or a `sorry` blocks the export exactly like the target. Verification is bound to
-the code that was retained — an accepted comparator receipt is rejected when the proof or any
-dependency changed after that run started, and a `disproof` receipt never counts as proof
-verification. ``allow_unverified`` downgrades verification problems to warnings for local previews,
-and never silently: the report says so and the PR description marks the proof as unverified.
+The workspace files are read from disk and bound to the accepted ``lake comparator`` receipt: the
+target's ``src/Main.lean`` hash must equal ``verifications.solution_sha256`` and, when the receipt
+records a ``solution_files`` manifest, every included module must still hash to its verified value.
+Root declarations (listed in ``project["theorem_names"]``) claim the comparator verdict; a non-root
+sublemma is marked ``not checked by comparator`` because the comparator only asserts the listed
+theorems. Nothing is written until the rendered Lean text is elaborated with ``lake env lean`` (the
+emitted file itself, plus ``#print axioms`` and a type check against each recorded statement), so a
+bundle that would not compile in a Mathlib checkout never reaches disk. A ``disproof`` receipt never
+counts as proof verification, and ``allow_unverified`` downgrades verification problems to warnings
+while labelling the preview DRAFT.
 """
 
 from __future__ import annotations
@@ -23,39 +27,45 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import textwrap
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 from . import store
+from .lean_project import parse_print_axioms
+from .runner import LeanRunner, load_runner_config
 
-EXPORT_SCHEMA_VERSION = 2
+EXPORT_SCHEMA_VERSION = 3
 TOOL_NAME = "Hermes proof-finder"
 AI_DISCLOSURE_LABEL = "LLM-generated"
 PROOF_VERIFICATION_MODES = ("plain", "paranoid")
 _PROOFED_STATUSES = ("proved", "verified")
-
-_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-_MODULE_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*(\.[A-Z][A-Za-z0-9_]*)*$")
-_NAMESPACE_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*(\.[A-Z][A-Za-z0-9_]*)*$")
-_SORRY_RE = re.compile(r"\b(sorry|admit)\b")
-_AXIOM_DECL_RE = re.compile(r"^\s*axiom\s+\S+", re.MULTILINE)
-_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*")
-_FILENAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
-_BY_KEYWORD_RE = re.compile(r"^by\b")
-_IMPORT_LINE_RE = re.compile(r"^import\s+(\S+)\s*$", re.MULTILINE)
-_MODULE_MARKER_RE = re.compile(r"^(?:import|prelude|namespace|section)\b", re.MULTILINE)
-_DECL_START_RE = re.compile(
-    r"^(?:@\[[^\]]*\]\s*)?(?:private\s+|protected\s+|nonrec\s+|noncomputable\s+)*"
-    r"(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_.']*)"
-)
-_PRAGMA_RE = re.compile(r"^(?:open|set_option|variable|universe|attribute)\b")
-
-# Names that make a reviewer ask "what is this?", or that mark the proof as an internal artefact.
-_DISCOURAGED_NAME_PARTS = ("aux", "tmp", "temp", "test", "demo", "scratch", "sandbox", "foo", "bar", "baz")
-_MAX_REVIEWABLE_PROOF_LINES = 100
 _ATTEMPTS_LIMIT = 1_000_000
+
+_QNAME_PATTERN = r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*"
+_NAME_RE = re.compile(r"^[a-z][A-Za-z0-9_']*$")
+_NAMESPACE_PART_RE = re.compile(r"^[A-Z][A-Za-z0-9']*$")
+_MODULE_RE = re.compile(r"^[A-Z][A-Za-z0-9_']*(\.[A-Z][A-Za-z0-9_']*)*$")
+_NAMESPACE_RE = _MODULE_RE
+_SRC_REL_RE = re.compile(r"^src/(?:[A-Za-z0-9_']+/)*[A-Za-z0-9_']+\.lean$")
+_COMMENT_DELIM_RE = re.compile(r"/-|-/")
+_DISCOURAGED_NAME_PARTS = ("aux", "tmp", "temp", "test", "demo", "scratch", "sandbox", "foo", "bar", "baz")
+_SORRY_OR_ADMIT_RE = re.compile(r"(?<![A-Za-z0-9_'])(sorry|admit)(?![A-Za-z0-9_'])")
+_AXIOM_DECL_RE = re.compile(
+    r"(?m)^\s*(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable|unsafe)\s+)*axiom\s+"
+)
+_DECL_LINE_RE = re.compile(
+    rf"^\s*(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable|nonrec|partial|unsafe)\s+)*"
+    rf"(?:theorem|lemma)\s+({_QNAME_PATTERN})(?:\s*\.\{{[^}}]*\}})?(?![A-Za-z0-9_'])"
+)
+_NAMESPACE_OPEN_RE = re.compile(rf"^\s*namespace\s+({_QNAME_PATTERN})\s*$")
+_SECTION_OPEN_RE = re.compile(r"^\s*(?:noncomputable\s+)?section(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$")
+_SCOPE_END_RE = re.compile(rf"^\s*end(?:\s+({_QNAME_PATTERN}))?\s*$")
+_STATEMENT_HEAD_RE = re.compile(
+    rf"^[ \t]*(?:@\[[^\]]*\][ \t]*)*(?:(?:private|protected|noncomputable|nonrec|partial|unsafe)[ \t]+)*"
+    rf"(?:theorem|lemma)[ \t]+({_QNAME_PATTERN})(?:[ \t]*\.\{{[^}}]*\}})?(?![A-Za-z0-9_'])"
+)
+_IMPORT_RE = re.compile(r"^\s*import\s+(.+?)\s*$")
 
 
 class ExportError(ValueError):
@@ -67,7 +77,213 @@ def _sha256(text: str) -> str:
 
 
 def _final_component(name: str) -> str:
-    return name.rsplit(".", 1)[-1]
+    return str(name).removeprefix("_root_.").rsplit(".", 1)[-1]
+
+
+def _bundle_file_stem(name: str) -> str:
+    """File stem for a declaration; primes are legal in Lean names but not in portable file names."""
+    return _final_component(name).replace("'", "")
+
+
+def _normalize_src_rel(raw: Any) -> Optional[str]:
+    rel = str(raw or "").strip().replace("\\", "/").lstrip("/")
+    if not _SRC_REL_RE.match(rel):
+        return None
+    return rel
+
+
+def _rel_path_to_module(rel_path: str) -> str:
+    without_src = rel_path[len("src/") :]
+    return without_src[: -len(".lean")].replace("/", ".")
+
+
+def _workspace_rel_path_for_module(module: str) -> Optional[str]:
+    """Map a Lean import to its workspace file, or ``None`` for an external module."""
+    if module == "Main":
+        return "src/Main.lean"
+    if module == "Statements":
+        return "src/Statements.lean"
+    if module == "Challenge":
+        return "Challenge.lean"
+    if module == "Lemmas":
+        return "src/Lemmas.lean"
+    if module.startswith("Lemmas."):
+        tail = module[len("Lemmas.") :]
+        parts = tail.split(".")
+        if all(re.fullmatch(r"[A-Za-z0-9_']+", part) for part in parts):
+            return "src/Lemmas/" + "/".join(parts) + ".lean"
+    return None
+
+
+def _normalize_imports(imports: Any) -> Optional[list[str]]:
+    if imports is None:
+        return None
+    if isinstance(imports, str):
+        items: list[Any] = [imports]
+    elif isinstance(imports, (list, tuple)):
+        items = list(imports)
+    else:
+        raise ValueError("`imports` must be a list of module names or a single module name.")
+    normalized: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError(f"Invalid import entry {item!r}; expected a module name string.")
+        module = item.strip()
+        if not module:
+            continue
+        if not _MODULE_RE.match(module):
+            raise ValueError(f"Invalid import module name: {module!r}")
+        if module not in normalized:
+            normalized.append(module)
+    return normalized or None
+
+
+def _blank_lean_comments(code: str, *, blank_strings: bool = False) -> str:
+    """Replace Lean comments (and optionally string literals) with spaces, preserving length/newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if code.startswith("--", i):
+            while i < n and code[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if code.startswith("/-", i):
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if code.startswith("/-", i):
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif code.startswith("-/", i):
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if code[i] == "\n" else " ")
+                    i += 1
+            continue
+        if ch == '"':
+            out.append(" " if blank_strings else ch)
+            i += 1
+            while i < n:
+                c = code[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if code[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if c == '"':
+                    if blank_strings:
+                        out.append(" ")
+                    else:
+                        out.append(c)
+                    i += 1
+                    break
+                out.append(("\n" if c == "\n" else " ") if blank_strings else c)
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _top_level_index(text: str, needle: str) -> int:
+    clean = _blank_lean_comments(text, blank_strings=True)
+    depth = 0
+    i = 0
+    while i < len(clean):
+        ch = clean[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and clean.startswith(needle, i):
+            return i
+        i += 1
+    return -1
+
+
+def _module_imports(source: str) -> list[str]:
+    clean = _blank_lean_comments(source, blank_strings=True)
+    modules: list[str] = []
+    for line in clean.splitlines():
+        match = _IMPORT_RE.match(line)
+        if not match:
+            continue
+        for token in match.group(1).split():
+            module = token.strip()
+            if module and module not in modules:
+                modules.append(module)
+    return modules
+
+
+def _strip_import_lines(source: str) -> str:
+    kept = [line for line in source.splitlines() if not _IMPORT_RE.match(line)]
+    return "\n".join(kept).strip("\n")
+
+
+def _scan_theorem_declarations(source: str) -> dict[str, int]:
+    """Return ``{fully_qualified_name: line_number}`` for theorem/lemma declarations in a module."""
+    clean = _blank_lean_comments(source, blank_strings=True)
+    stack: list[tuple[str, str]] = []
+    found: dict[str, int] = {}
+    for line_no, line in enumerate(clean.splitlines(), 1):
+        match = _NAMESPACE_OPEN_RE.match(line)
+        if match:
+            stack.append(("ns", match.group(1)))
+            continue
+        match = _SECTION_OPEN_RE.match(line)
+        if match:
+            stack.append(("sec", match.group(1) or ""))
+            continue
+        match = _SCOPE_END_RE.match(line)
+        if match:
+            name = match.group(1) or ""
+            if not stack:
+                continue
+            if not name:
+                stack.pop()
+                continue
+            for idx in range(len(stack) - 1, -1, -1):
+                kind, frame_name = stack[idx]
+                if frame_name and (frame_name == name or frame_name.endswith("." + name)):
+                    del stack[idx:]
+                    break
+                if kind == "sec":
+                    del stack[idx:]
+                    break
+            else:
+                stack.pop()
+            continue
+        match = _DECL_LINE_RE.match(line)
+        if match:
+            raw = match.group(1).removeprefix("_root_.")
+            prefix = ".".join(frame for kind, frame in stack if kind == "ns" and frame)
+            fq = f"{prefix}.{raw}" if prefix else raw
+            found.setdefault(fq, line_no)
+    return found
+
+
+def _audit_module_tokens(rel_path: str, source: str) -> list[str]:
+    """Hard-gate a workspace module's code tokens (comments and strings excluded)."""
+    cleaned = _blank_lean_comments(source, blank_strings=True)
+    blockers: list[str] = []
+    for line_no, line in enumerate(cleaned.splitlines(), 1):
+        for match in _SORRY_OR_ADMIT_RE.finditer(line):
+            blockers.append(
+                f"Workspace module `{rel_path}` line {line_no} uses `{match.group(1)}`; "
+                "Mathlib does not accept unfinished proofs."
+            )
+    if _AXIOM_DECL_RE.search(cleaned):
+        blockers.append(
+            f"Workspace module `{rel_path}` declares its own `axiom`; Mathlib rejects smuggled assumptions."
+        )
+    return blockers
 
 
 def _latest_verification(project_id: str, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
@@ -127,189 +343,375 @@ def _merge_attempt_summaries(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _looks_like_module(code: str) -> bool:
-    """A stored submission may be the whole module, not just a tactic block."""
-    return bool(_MODULE_MARKER_RE.search(code))
+def check_mathlib_name(name: str) -> list[str]:
+    """Return the naming-convention violations a Mathlib reviewer would raise.
 
-
-def _extract_module_parts(code: str, name: str) -> dict[str, Any]:
-    """Split a stored module into imports, pragmas and the declaration for ``name``.
-
-    ``submit_lemma`` stores the full module source it compiled, so a recorded proof can start with
-    `import Mathlib` and contain several declarations. Emitting that verbatim after `:= by` produces
-    a file that cannot elaborate, so the target declaration is lifted out and its imports are kept.
+    Namespaced declarations are judged namespace-by-namespace and by their final component.
+    Mathlib allows lowerCamelCase definition names inside snake_case theorem names
+    (``isUnit_iff_ne_zero``) and primed names (``dvd_add'``).
     """
-    lines = code.splitlines()
-    imports: list[str] = []
-    pragmas: list[str] = []
-    start: Optional[int] = None
-    target = _final_component(name)
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("import "):
-            imports.append(stripped.split(None, 1)[1].strip())
-            continue
-        match = _DECL_START_RE.match(stripped)
-        if match and _final_component(match.group(1)) == target:
-            start = index
+    problems: list[str] = []
+    raw = str(name or "").strip().removeprefix("_root_.")
+    if not raw:
+        return ["Lemma has no declaration name."]
+    parts = raw.split(".")
+    final = parts[-1]
+    for part in parts[:-1]:
+        if not _NAMESPACE_PART_RE.match(part):
+            problems.append(f"Namespace component `{part}` in `{name}` is not UpperCamelCase.")
+    if not _NAME_RE.match(final):
+        if final and final[0].isupper():
+            problems.append(
+                f"`{final}` is not snake_case; theorem names of propositions must be lower-case "
+                "snake_case (upper case is reserved for types and structures)."
+            )
+        else:
+            problems.append(
+                f"`{final}` is not a valid Lean snake_case theorem name "
+                "(letters, digits, `_` and `'`; must start with a lowercase letter)."
+            )
+    core = final.replace("_", "").replace("'", "")
+    if len(core) < 3:
+        problems.append(f"`{final}` is too short to describe the statement; use a descriptive name.")
+    if final.endswith("_"):
+        problems.append(f"`{final}` ends with an underscore; drop the trailing separator.")
+    if "__" in final:
+        problems.append(f"`{final}` contains a double underscore.")
+    tokens = final.split("_")
+    for part in _DISCOURAGED_NAME_PARTS:
+        if part in tokens or final.startswith(f"{part}_") or final.endswith(f"_{part}"):
+            problems.append(
+                f"`{final}` reads like an internal artefact (`{part}`); name it after the mathematics."
+            )
             break
-        if _PRAGMA_RE.match(stripped):
-            pragmas.append(stripped)
-    if start is None:
-        raise ExportError(
-            f"Stored submission is a full module but no declaration for `{name}` was found in it."
+    return problems
+
+
+def _statement_signature(statement: str, name: str) -> tuple[Optional[str], Optional[str]]:
+    """Parse ``theorem <name> <binders> : <type>`` and return the binders/type part after the name."""
+    text = str(statement or "").strip()
+    target = str(name or "").strip().removeprefix("_root_.")
+    if not text:
+        return None, "the recorded statement is empty"
+    text = re.sub(r"^(?:@\[[^\]]*\]\s*)+", "", text)
+    text = re.sub(r"^(?:(?:private|protected|noncomputable|nonrec|partial|unsafe)\s+)+", "", text)
+    match = _STATEMENT_HEAD_RE.match(text)
+    if not match:
+        return None, "the recorded statement does not begin with `theorem`/`lemma <name>`"
+    declared = match.group(1).removeprefix("_root_.")
+    if declared not in (target, _final_component(target)):
+        return None, f"the recorded statement names `{declared}` but the exported lemma is `{target}`"
+    rest = text[match.end() :].strip()
+    assign = _top_level_index(rest, ":=")
+    if assign != -1:
+        tail = rest[assign + 2 :].strip()
+        if tail.startswith("by") or tail in ("sorry", "admit") or tail.startswith("sorry"):
+            rest = rest[:assign].rstrip()
+        else:
+            return None, "the recorded statement carries a non-stub proof term; cannot use it as a type check"
+    if not rest:
+        return None, "the recorded statement has no type"
+    return rest, None
+
+
+def _statement_example(statement: str, name: str) -> tuple[Optional[str], Optional[str]]:
+    """Build the Lean ``example`` that checks the emitted constant against its recorded statement."""
+    target = str(name or "").strip().removeprefix("_root_.")
+    rest, problem = _statement_signature(statement, target)
+    if problem or rest is None:
+        return None, problem or "invalid statement"
+    if rest.startswith(":"):
+        type_text = rest[1:].strip()
+        if not type_text:
+            return None, "the recorded statement has no type"
+        return f"example : {type_text} := {target}", None
+    colon = _top_level_index(rest, ":")
+    if colon == -1:
+        return None, "the recorded statement has binders but no result type"
+    binders = rest[:colon].strip()
+    type_text = rest[colon + 1 :].strip()
+    if not binders:
+        return None, "the recorded statement has no binders or type"
+    if binders[0] not in "({[":
+        return None, "the recorded statement does not have valid binder syntax"
+    if not type_text:
+        return None, "the recorded statement has no result type"
+    return f"example : ∀ {binders}, {type_text} := {target}", None
+
+
+def _statement_summary(statement: str, name: str) -> str:
+    rest, problem = _statement_signature(statement, name)
+    if problem or rest is None:
+        return str(statement or "").strip()
+    rest = rest.strip()
+    return rest[1:].strip() if rest.startswith(":") else rest
+
+
+def _collect_workspace_modules(
+    runner: LeanRunner, ws: str, target_rel: str
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Read the target module and its workspace-local imports from disk, dependencies first."""
+    blockers: list[str] = []
+    modules: list[dict[str, Any]] = []
+    visited: set[str] = set()
+    visiting: set[str] = set()
+
+    def visit(rel: str) -> None:
+        if rel in visited:
+            return
+        if rel in visiting:
+            blockers.append(f"Workspace module import cycle involving `{rel}`.")
+            return
+        visiting.add(rel)
+        path = f"{ws}/{rel}"
+        try:
+            exists = runner.path_exists(path)
+        except Exception:
+            exists = False
+        if not exists:
+            blockers.append(f"Verified workspace module `{rel}` is missing on disk ({path}).")
+            visiting.discard(rel)
+            visited.add(rel)
+            return
+        try:
+            source = runner.read_text(path)
+        except Exception as exc:
+            blockers.append(f"Could not read workspace module `{rel}`: {exc}")
+            visiting.discard(rel)
+            visited.add(rel)
+            return
+        for module in _module_imports(source):
+            local_rel = _workspace_rel_path_for_module(module)
+            if local_rel is None:
+                if not _MODULE_RE.match(module):
+                    blockers.append(
+                        f"Workspace module `{rel}` imports unsupported module name `{module}`."
+                    )
+                continue
+            if local_rel == "Challenge.lean":
+                blockers.append(
+                    f"Workspace module `{rel}` imports `Challenge`; the challenge statement file "
+                    "is not part of a Mathlib contribution bundle."
+                )
+                continue
+            if _normalize_src_rel(local_rel) is None:
+                blockers.append(f"Workspace module `{rel}` imports unsupported local module `{module}`.")
+                continue
+            visit(local_rel)
+        visiting.discard(rel)
+        visited.add(rel)
+        modules.append({"rel_path": rel, "module": _rel_path_to_module(rel), "source": source})
+
+    visit(target_rel)
+    return modules, blockers
+
+
+def _assess_verification(
+    verification: Optional[dict[str, Any]],
+    project: dict[str, Any],
+    *,
+    is_root_target: bool,
+    module_hashes: dict[str, str],
+    main_sha: Optional[str],
+) -> dict[str, Any]:
+    """Decide whether an accepted comparator receipt covers the target's verified files."""
+    if not is_root_target:
+        return {
+            "checked": False,
+            "status": "not checked by comparator (non-root lemma)",
+            "verification_current": False,
+            "issue": None,
+        }
+    if not verification:
+        return {
+            "checked": True,
+            "status": "not verified for this challenge",
+            "verification_current": False,
+            "issue": "No `proof_verify` run recorded; the comparator has not checked the statement.",
+        }
+    mode = str(verification.get("mode") or "")
+    if mode not in PROOF_VERIFICATION_MODES:
+        return {
+            "checked": True,
+            "status": "not verified for this challenge",
+            "verification_current": False,
+            "issue": (
+                f"The latest receipt is a `{mode or 'unknown'}` run, not a proof verification "
+                f"({'/'.join(PROOF_VERIFICATION_MODES)}); export needs a proof-verification run."
+            ),
+        }
+    if verification.get("status") != "accepted":
+        return {
+            "checked": True,
+            "status": "not verified for this challenge",
+            "verification_current": False,
+            "issue": f"Latest verification is `{verification.get('status')}`, not `accepted`.",
+        }
+    if verification.get("challenge_sha256") != project.get("challenge_sha256"):
+        return {
+            "checked": True,
+            "status": "not verified for this challenge",
+            "verification_current": False,
+            "issue": "Latest accepted verification is for a different challenge hash; re-run `proof_verify`.",
+        }
+    solution_sha = str(verification.get("solution_sha256") or "")
+    if not solution_sha:
+        return {
+            "checked": True,
+            "status": "not verified for this challenge",
+            "verification_current": False,
+            "issue": "Accepted verification receipt does not record a `src/Main.lean` hash; re-run `proof_verify`.",
+        }
+    if not main_sha or main_sha != solution_sha:
+        return {
+            "checked": True,
+            "status": "not verified for this challenge",
+            "verification_current": False,
+            "issue": (
+                "`src/Main.lean` on disk changed after the accepted comparator run "
+                "(solution hash mismatch); re-run `proof_verify` on the retained workspace."
+            ),
+        }
+    manifest = verification.get("solution_files") or {}
+    if isinstance(manifest, dict) and manifest:
+        changed = sorted(
+            rel for rel, digest in module_hashes.items() if manifest.get(rel) != digest
         )
-    decl_lines = [lines[start]]
-    for line in lines[start + 1 :]:
-        if line.strip() and not line[:1].isspace():
-            break
-        decl_lines.append(line)
-    return {"imports": imports, "pragmas": pragmas, "declaration": "\n".join(decl_lines).rstrip()}
-
-
-def _declared_name(declaration: str) -> str:
-    first = next((line for line in declaration.splitlines() if line.strip()), "")
-    match = _DECL_START_RE.match(first.strip())
-    return match.group(1) if match else ""
-
-
-def _requalify(declaration: str, declared: str, name: str) -> str:
-    """Rename a lifted declaration to the ledger's fully qualified name."""
-    if not declared or declared == name:
-        return declaration
-    head, sep, tail = declaration.partition(declared)
-    return f"{head}{name}{tail}" if sep else declaration
-
-
-def _indent_block(code: str, width: int = 2) -> str:
-    """Dedent a recorded tactic block, then indent it uniformly.
-
-    Stored proofs carry whatever indentation the prover used. Re-indenting without dedenting first
-    produces a shallower first line and a deeper continuation, which Lean reads as a new block and
-    rejects ("Tactic `introN` failed" even though the tactic is fine).
-    """
-    body = textwrap.dedent(code).strip("\n")
-    pad = " " * width
-    return "\n".join(f"{pad}{line}" if line.strip() else line for line in body.splitlines())
-
-
-def _statement_type(statement: str, name: str) -> str:
-    """Strip a leading `theorem <name>` from a recorded statement, leaving the type."""
-    text = statement.strip()
-    for keyword in ("theorem", "lemma"):
-        for candidate in (name, _final_component(name)):
-            prefix = f"{keyword} {candidate}"
-            if text.startswith(prefix):
-                rest = text[len(prefix) :].strip()
-                return rest[1:].strip() if rest.startswith(":") else rest
-    return text
-
-
-def _declaration_text(proof: str, lemma: dict[str, Any]) -> str:
-    """Normalise "statement + proof" into one Lean declaration."""
-    statement = str(lemma.get("statement") or "").strip()
-    name = str(lemma["name"])
-    code = str(proof or "").strip("\n")
-    stripped = code.lstrip()
-
-    if _looks_like_module(code):
-        parts = _extract_module_parts(code, name)
-        return _requalify(parts["declaration"], _declared_name(parts["declaration"]), name)
-    if stripped.startswith(("theorem ", "lemma ")):
-        return stripped
-
-    head = statement
-    if not head.startswith(("theorem ", "lemma ")):
-        head = (
-            f"theorem {name} {head}"
-            if head.startswith(("(", "{", "["))
-            else f"theorem {name} : {head}"
-        )
-    if stripped.startswith(":="):
-        return f"{head} {stripped}"
-    if _BY_KEYWORD_RE.match(stripped):
-        return f"{head} := {stripped}"
-    return f"{head} := by\n{_indent_block(code)}"
-
-
-def _module_imports(proof: str) -> list[str]:
-    """Imports declared by a full-module submission, if any."""
-    return [match.group(1) for match in _IMPORT_LINE_RE.finditer(proof)]
-
-
-def _module_pragmas(proof: str, name: str) -> list[str]:
-    if not _looks_like_module(proof):
-        return []
-    try:
-        return list(_extract_module_parts(proof, name)["pragmas"])
-    except ExportError:
-        return []
-
-
-def _declaration_provenance(role: str, detail: dict[str, Any]) -> dict[str, Any]:
-    code = str(detail.get("code") or "")
+        if changed:
+            shown = ", ".join(f"`{rel}`" for rel in changed)
+            return {
+                "checked": True,
+                "status": "not verified for this challenge",
+                "verification_current": False,
+                "issue": (
+                    f"{shown} changed after the accepted comparator run (solution manifest mismatch); "
+                    "re-run `proof_verify` on the retained workspace."
+                ),
+            }
+        if "src/Main.lean" in manifest and manifest["src/Main.lean"] != solution_sha:
+            return {
+                "checked": True,
+                "status": "not verified for this challenge",
+                "verification_current": False,
+                "issue": "Verification receipt solution manifest disagrees with `solution_sha256`; "
+                "re-run `proof_verify`.",
+            }
     return {
-        "role": role,
-        "id": detail["id"],
-        "name": detail["name"],
-        "status": detail["status"],
-        "statement": detail["statement"],
-        "proof_sha256": _sha256(code) if code else "",
-        "axioms": list(detail.get("axioms") or []),
-        "attempts_count": int(detail.get("attempts_count") or 0),
-        "updated_at": float(detail.get("updated_at") or 0),
-        "attempts": _attempt_summary(list(detail.get("attempts") or [])),
-        "proof": code,
+        "checked": True,
+        "status": "accepted",
+        "verification_current": True,
+        "issue": None,
     }
 
 
-def _declaration_closure(
-    project_id: str, target: dict[str, Any], db_path: Optional[Path] = None
-) -> list[dict[str, Any]]:
-    """Target plus every project lemma its proof mentions, dependencies first."""
-    with store.connect(db_path) as conn:
-        rows = conn.execute("SELECT * FROM lemmas WHERE project_id = ?", (project_id,)).fetchall()
-    by_name = {row["name"]: store._row_to_lemma(row) for row in rows}
-    ordered: list[dict[str, Any]] = []
-    seen: set[str] = set()
-
-    def visit(lemma: dict[str, Any]) -> None:
-        if lemma["name"] in seen:
-            return
-        seen.add(lemma["name"])
-        text = f"{lemma.get('statement') or ''}\n{lemma.get('code') or ''}"
-        mentioned = set(_WORD_RE.findall(text))
-        for name, other in by_name.items():
-            if other["name"] == lemma["name"]:
-                continue
-            if name in mentioned or _final_component(name) in mentioned:
-                visit(other)
-        ordered.append(
-            store.get_lemma_detail(lemma["id"], attempts_limit=_ATTEMPTS_LIMIT, db_path=db_path)
-        )
-
-    visit(target)
-    return ordered
-
-
-def collect_provenance(
-    project_id: str, lemma_ref: str, *, db_path: Optional[Path] = None
-) -> dict[str, Any]:
-    """Assemble everything a reviewer may ask about one proved lemma and its dependencies."""
+def _collect_provenance(
+    project_id: str,
+    lemma_ref: str,
+    *,
+    runner: LeanRunner,
+    db_path: Optional[Path] = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
     project = store.get_project(project_id, db_path=db_path)
     if not project:
         raise KeyError(f"Project {project_id!r} not found.")
     lemma = store.resolve_lemma(project_id, lemma_ref, db_path=db_path)
-    closure = _declaration_closure(project_id, lemma, db_path=db_path)
-    target = closure[-1]
-    ordered = [item for item in closure if item["name"] != target["name"]] + [target]
-    dependencies = [_declaration_provenance("dependency", item) for item in ordered[:-1]]
-    target_info = _declaration_provenance("target", target)
+    blockers: list[str] = []
+    modules: list[dict[str, Any]] = []
+    ws = str(project.get("workspace_path") or "").rstrip("/")
+    target_rel = _normalize_src_rel(lemma.get("module_path") or "")
+
+    if not ws:
+        blockers.append("Project workspace_path is empty; cannot read verified workspace files.")
+    elif target_rel is None:
+        blockers.append(
+            f"Lemma `{lemma['name']}` has an unsafe or non-src module_path: "
+            f"{lemma.get('module_path')!r}."
+        )
+    else:
+        modules, import_blockers = _collect_workspace_modules(runner, ws, target_rel)
+        blockers.extend(import_blockers)
+
+    module_hashes: dict[str, str] = {}
+    for module in modules:
+        try:
+            digest = runner.file_sha256(f"{ws}/{module['rel_path']}")
+        except Exception as exc:
+            digest = ""
+            blockers.append(f"Could not hash workspace module `{module['rel_path']}`: {exc}")
+        module["sha256"] = digest
+        module_hashes[module["rel_path"]] = digest
+
+    module_order = {module["rel_path"]: index for index, module in enumerate(modules)}
+    module_sources = {module["rel_path"]: module["source"] for module in modules}
+    declarations_by_module = {
+        module["rel_path"]: _scan_theorem_declarations(module["source"]) for module in modules
+    }
+    target_name = str(lemma["name"]).removeprefix("_root_.")
+    if target_rel and modules and target_name not in declarations_by_module.get(target_rel, {}):
+        blockers.append(
+            f"Target declaration `{target_name}` was not found in workspace module `{target_rel}`; "
+            "the on-disk source does not match the ledger entry."
+        )
+
+    detail = store.get_project_detail(project_id, attempts_limit=0, db_path=db_path)
+    included: list[tuple[dict[str, Any], str]] = []
+    for item in detail.get("lemmas") or []:
+        name = str(item["name"]).removeprefix("_root_.")
+        for rel_path, decl_map in declarations_by_module.items():
+            if name in decl_map:
+                included.append((item, rel_path))
+                break
+    included.sort(key=lambda pair: module_order.get(pair[1], 10**6))
+
+    declarations: list[dict[str, Any]] = []
+    for item, rel_path in included:
+        item_detail = store.get_lemma_detail(item["id"], attempts_limit=_ATTEMPTS_LIMIT, db_path=db_path)
+        summary = _attempt_summary(item_detail.get("attempts") or [])
+        declarations.append(
+            {
+                "role": "target" if item["id"] == lemma["id"] else "dependency",
+                "id": item["id"],
+                "name": item["name"],
+                "module_path": rel_path,
+                "module_sha256": module_hashes.get(rel_path, ""),
+                "status": item["status"],
+                "statement": item["statement"],
+                "axioms": list(item.get("axioms") or []),
+                "attempts_count": int(item.get("attempts_count") or 0),
+                "updated_at": float(item.get("updated_at") or 0),
+                "attempts": summary,
+            }
+        )
+
+    target_entries = [item for item in declarations if item["role"] == "target"]
+    dependency_entries = [item for item in declarations if item["role"] == "dependency"]
+    if not target_entries and not blockers:
+        blockers.append(
+            f"Target declaration `{target_name}` is not present in the included workspace modules."
+        )
+
     verification = _latest_verification(project_id, db_path=db_path)
-    current, issue = _verification_state(verification, project, [target_info, *dependencies])
-    return {
+    is_root_target = target_name in [
+        str(name).removeprefix("_root_.") for name in (project.get("theorem_names") or [])
+    ]
+    main_sha: Optional[str] = None
+    if ws:
+        try:
+            main_path = f"{ws}/src/Main.lean"
+            if runner.path_exists(main_path):
+                main_sha = runner.file_sha256(main_path)
+        except Exception:
+            main_sha = None
+    assessment = _assess_verification(
+        verification,
+        project,
+        is_root_target=is_root_target,
+        module_hashes=module_hashes,
+        main_sha=main_sha,
+    )
+
+    target_source = module_sources.get(target_rel or "", "")
+    provenance: dict[str, Any] = {
         "schema": EXPORT_SCHEMA_VERSION,
         "tool": TOOL_NAME,
         "generated_at": time.time(),
@@ -321,151 +723,71 @@ def collect_provenance(
             "workspace_path": project["workspace_path"],
         },
         "lemma": {
-            "id": target_info["id"],
-            "name": target_info["name"],
-            "module_path": target.get("module_path", ""),
-            "status": target_info["status"],
-            "statement": target_info["statement"],
-            "proof_sha256": target_info["proof_sha256"],
-            "axioms": target_info["axioms"],
-            "attempts_count": target_info["attempts_count"],
-            "updated_at": target_info["updated_at"],
+            "id": lemma["id"],
+            "name": lemma["name"],
+            "module_path": target_rel or lemma.get("module_path", ""),
+            "status": lemma["status"],
+            "statement": lemma["statement"],
+            "module_sha256": module_hashes.get(target_rel or "", ""),
+            "axioms": list(lemma.get("axioms") or []),
+            "attempts_count": int(lemma.get("attempts_count") or 0),
+            "updated_at": float(lemma.get("updated_at") or 0),
         },
-        "proof": target_info["proof"],
-        "declarations": [*dependencies, target_info],
-        "dependencies": dependencies,
+        "proof": target_source,
+        "modules": [
+            {"module": module["module"], "path": module["rel_path"], "sha256": module["sha256"]}
+            for module in modules
+        ],
+        "declarations": declarations,
+        "dependencies": dependency_entries,
         "attempts": _merge_attempt_summaries(
-            [item["attempts"] for item in [*dependencies, target_info]]
+            [item["attempts"] for item in [*dependency_entries, *target_entries]]
         ),
         "verification": verification,
-        "verification_current": current,
-        "verification_issue": issue,
+        "verification_current": assessment["verification_current"],
+        "verification_issue": assessment["issue"],
+        "comparator": {
+            "checked": assessment["checked"],
+            "status": assessment["status"],
+            "reason": assessment["issue"],
+        },
     }
+    return provenance, modules, blockers
 
 
-def _verification_state(
-    verification: Optional[dict[str, Any]],
-    project: dict[str, Any],
-    declarations: list[dict[str, Any]],
-) -> tuple[bool, Optional[str]]:
-    """Decide whether the stored receipt covers the code being exported."""
-    if not verification:
-        return False, "No `proof_verify` run recorded; the comparator has not checked the statement."
-    mode = str(verification.get("mode") or "")
-    if mode not in PROOF_VERIFICATION_MODES:
-        return False, (
-            f"The latest receipt is a `{mode or 'unknown'}` run, not a proof verification "
-            f"({'/'.join(PROOF_VERIFICATION_MODES)}); export needs a proof-verification run."
-        )
-    if verification.get("status") != "accepted":
-        return False, f"Latest verification is `{verification.get('status')}`, not `accepted`."
-    if verification.get("challenge_sha256") != project["challenge_sha256"]:
-        return False, (
-            "Latest accepted verification is for a different challenge hash; re-run `proof_verify`."
-        )
-    # An accepted run rewrites the root lemma (`status='verified'`, `updated_at=finished_at`), so the
-    # receipt covers every proof whose code was last touched at or before the run finished. Any later
-    # write — a failed resubmission overwrites the retained proof via `record_attempt` — invalidates it.
-    cutoff = float(verification.get("finished_at") or verification.get("started_at") or 0)
-    changed = [d["name"] for d in declarations if float(d.get("updated_at") or 0) > cutoff]
-    if changed:
-        shown = ", ".join(f"`{name}`" for name in changed)
-        return False, (
-            f"{shown} changed after the verified comparator run finished, so the receipt covers older "
-            "code. Re-run `proof_verify` on the retained proof."
-        )
-    return True, None
+def collect_provenance(
+    project_id: str,
+    lemma_ref: str,
+    *,
+    runner: Optional[LeanRunner] = None,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Assemble everything a reviewer may ask about one proved lemma from its verified workspace files."""
+    r = runner or LeanRunner(load_runner_config())
+    provenance, _modules, _blockers = _collect_provenance(
+        project_id, lemma_ref, runner=r, db_path=db_path
+    )
+    return provenance
 
 
-def check_mathlib_name(name: str) -> list[str]:
-    """Return the naming-convention violations a Mathlib reviewer would raise.
-
-    Namespaced declarations (`Nat.dvd_add_closure`) are judged by their final component; the
-    namespace is rendered separately when the file is written.
-    """
-    problems: list[str] = []
-    if not name:
-        return ["Lemma has no declaration name."]
-    final = _final_component(name)
-    namespace = name[: -len(final) - 1] if "." in name else ""
-    for part in namespace.split(".") if namespace else []:
-        if not _NAMESPACE_RE.match(part):
-            problems.append(f"Namespace component `{part}` in `{name}` is not UpperCamelCase.")
-    if not _NAME_RE.match(final):
-        problems.append(
-            f"`{final}` is not snake_case; theorem names of propositions must be lower-case "
-            "snake_case (upper case is reserved for types and structures)."
-        )
-    if len(final.replace("_", "")) < 3:
-        problems.append(f"`{final}` is too short to describe the statement; use a descriptive name.")
-    if final.endswith("_"):
-        problems.append(f"`{final}` ends with an underscore; drop the trailing separator.")
-    if "__" in final:
-        problems.append(f"`{final}` contains a double underscore.")
-    for part in _DISCOURAGED_NAME_PARTS:
-        if part in final.split("_") or final.startswith(f"{part}_") or final.endswith(f"_{part}"):
-            problems.append(
-                f"`{final}` reads like an internal artefact (`{part}`); name it after the mathematics."
-            )
-            break
-    return problems
-
-
-def _audit_declaration(
-    declaration: dict[str, Any], *, docstring: Optional[str] = None
-) -> tuple[list[str], list[str]]:
-    """Run the hard gates for one exported declaration (target or dependency)."""
+def _audit_declaration(declaration: dict[str, Any]) -> list[str]:
     blockers: list[str] = []
-    warnings: list[str] = []
-    name = str(declaration["name"])
-    label = "" if declaration["role"] == "target" else f"Dependency `{name}`: "
-    code = str(declaration.get("proof") or "")
-
-    if declaration["status"] not in _PROOFED_STATUSES:
+    name = str(declaration.get("name") or "").strip().removeprefix("_root_.")
+    label = "" if declaration.get("role") == "target" else f"Dependency `{name}`: "
+    if not name:
+        return ["Declaration has no name."]
+    if declaration.get("status") not in _PROOFED_STATUSES:
         blockers.append(
-            f"{label}status is `{declaration['status']}`; only a proved lemma can be exported."
+            f"{label}status is `{declaration.get('status')}`; only a proved lemma can be exported."
         )
-    if not code.strip():
-        blockers.append(f"{label}no proof code is recorded.")
-    for match in _SORRY_RE.finditer(code):
-        blockers.append(
-            f"{label}proof contains `{match.group(0)}`; Mathlib does not accept unfinished proofs."
-        )
-    if _AXIOM_DECL_RE.search(code):
-        blockers.append(f"{label}proof declares its own `axiom`; Mathlib rejects smuggled assumptions.")
+    if not str(declaration.get("statement") or "").strip():
+        blockers.append(f"{label}statement is empty.")
     bad_axioms = [a for a in declaration.get("axioms") or [] if a not in store.STANDARD_AXIOMS]
     if bad_axioms:
         blockers.append(f"{label}proof depends on non-standard axioms: {bad_axioms}.")
-    if not _FILENAME_RE.match(_final_component(name)):
-        blockers.append(f"{label}name `{name}` cannot be used as a file name.")
     for problem in check_mathlib_name(name):
         blockers.append(f"{label}{problem}" if label else problem)
-    if code.strip():
-        try:
-            _declaration_text(code, declaration)
-        except ExportError as exc:
-            blockers.append(f"{label}{exc}")
-    if docstring is not None:
-        if not str(docstring).strip():
-            blockers.append("A docstring is required: describe the statement, not the proof.")
-        elif not str(docstring).strip().endswith((".", "?", ":")):
-            warnings.append("Docstring does not end like a sentence; Mathlib style expects one.")
-    if "native_decide" in code:
-        warnings.append(
-            f"{label}`native_decide` is present; reviewers ask for a kernel-only alternative unless "
-            "the computation is genuinely large."
-        )
-    if "set_option maxHeartbeats" in code:
-        warnings.append(
-            f"{label}`set_option maxHeartbeats` is present; prefer a proof that fits the default budget."
-        )
-    proof_lines = len([line for line in code.splitlines() if line.strip()])
-    if proof_lines > _MAX_REVIEWABLE_PROOF_LINES:
-        warnings.append(
-            f"{label}proof is {proof_lines} lines; golf it before submitting "
-            "(`pf golf` is not implemented yet)."
-        )
-    return blockers, warnings
+    return blockers
 
 
 def audit_provenance(
@@ -476,13 +798,12 @@ def audit_provenance(
     warnings: list[str] = []
     if not str(author or "").strip():
         blockers.append("`author` is required for the copyright header.")
+    if not str(docstring or "").strip():
+        blockers.append("A docstring is required: describe the statement, not the proof.")
+    elif not str(docstring).strip().endswith((".", "?", ":")):
+        warnings.append("Docstring does not end like a sentence; Mathlib style expects one.")
     for declaration in provenance.get("declarations") or []:
-        if declaration["role"] == "target":
-            found, notes = _audit_declaration(declaration, docstring=docstring)
-        else:
-            found, notes = _audit_declaration(declaration)
-        blockers.extend(found)
-        warnings.extend(notes)
+        blockers.extend(_audit_declaration(declaration))
     issue = provenance.get("verification_issue")
     if issue:
         (warnings if allow_unverified else blockers).append(issue)
@@ -493,29 +814,180 @@ def audit_provenance(
     return {"blockers": blockers, "warnings": warnings}
 
 
+def _insert_docstring_before_declaration(body: str, target_name: str, docstring: str) -> str:
+    declarations = _scan_theorem_declarations(body)
+    line_no = declarations.get(target_name)
+    if not line_no:
+        return body
+    lines = body.splitlines()
+    index = line_no - 1
+    stripped = lines[index].lstrip()
+    if stripped.startswith("@[") or stripped.startswith(("private ", "protected ")):
+        return body
+    prev = index - 1
+    while prev >= 0 and not lines[prev].strip():
+        prev -= 1
+    if prev >= 0:
+        prev_stripped = lines[prev].lstrip()
+        if prev_stripped.startswith(("@[", "/--", "/-")):
+            return body
+    indent = lines[index][: len(lines[index]) - len(stripped)]
+    doc_lines = docstring.strip().splitlines() or [""]
+    comment = [f"{indent}/-- {doc_lines[0]}"]
+    comment.extend(f"{indent}{line}" for line in doc_lines[1:])
+    comment[-1] += " -/"
+    return "\n".join([*lines[:index], *comment, *lines[index:]])
+
+
+def _render_bundle(
+    provenance: dict[str, Any],
+    modules: list[dict[str, Any]],
+    *,
+    docstring: str,
+    author: str,
+    imports: Optional[list[str]] = None,
+) -> tuple[str, list[str]]:
+    """Render the contribution file: header, module docstring, imports, inlined verified modules."""
+    project = provenance["project"]
+    lemma = provenance["lemma"]
+    target_rel = _normalize_src_rel(lemma.get("module_path") or "")
+    target_name = str(lemma["name"]).removeprefix("_root_.")
+
+    external: list[str] = []
+    for module in imports or ["Mathlib"]:
+        if _workspace_rel_path_for_module(module) is None and module not in external:
+            external.append(module)
+    for module in modules:
+        for imported in _module_imports(module["source"]):
+            if _workspace_rel_path_for_module(imported) is not None:
+                continue
+            if imported not in external:
+                external.append(imported)
+    if not external:
+        external = ["Mathlib"]
+
+    chunks: list[str] = []
+    for module in modules:
+        body = _strip_import_lines(module["source"])
+        if module["rel_path"] == target_rel:
+            body = _insert_docstring_before_declaration(body, target_name, docstring)
+        chunks.append(
+            f"-- From {module['rel_path']} ({module['module']})\nsection\n{body.strip()}\nend"
+        )
+    body_text = "\n\n".join(chunks)
+
+    stamp = time.gmtime().tm_year
+    import_lines = "\n".join(f"import {module}" for module in external)
+    text = (
+        f"/-\nCopyright (c) {stamp} {author.strip()}. All rights reserved.\n"
+        "Released under Apache 2.0 license as described in the file LICENSE.\n"
+        f"Authors: {author.strip()}\n-/\n"
+        f"{import_lines}\n\n"
+        "/-!\n"
+        f"# {project['title'].strip()}\n\n"
+        f"{docstring.strip()}\n\n"
+        f"Exported by {TOOL_NAME} from project `{project['id']}`; provenance is recorded in "
+        f"`{_bundle_file_stem(target_name)}.provenance.json`.\n"
+        "-/\n\n"
+        f"{body_text.strip()}\n"
+    )
+    return text, external
+
+
+def _lean_audit_bundle(
+    runner: LeanRunner,
+    ws: str,
+    lean_text: str,
+    provenance: dict[str, Any],
+) -> dict[str, Any]:
+    """Elaborate the emitted Lean text, check declaration types, and audit axioms."""
+    blockers: list[str] = []
+    appendix: list[str] = []
+    declarations = provenance.get("declarations") or []
+    for declaration in declarations:
+        name = str(declaration["name"]).removeprefix("_root_.")
+        appendix.append(f"#print axioms {name}")
+        example, problem = _statement_example(str(declaration.get("statement") or ""), name)
+        if problem or not example:
+            blockers.append(
+                f"Declaration `{declaration['name']}`: cannot type-check the emitted constant "
+                f"against its recorded statement: {problem or 'invalid statement'}."
+            )
+        else:
+            appendix.append(example)
+    if blockers:
+        return {"elaborated": False, "blockers": blockers, "axioms": {}, "output": ""}
+
+    audit_src = lean_text.rstrip() + "\n\n" + "\n".join(appendix) + "\n"
+    script = 'export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"\nlake env lean --stdin'
+    base_timeout = int(getattr(getattr(runner, "config", None), "default_timeout_seconds", 90) or 90)
+    timeout = max(base_timeout, 420)
+    rc, out, err = runner.run_bash(script, cwd=ws, stdin_text=audit_src, timeout=timeout)
+    combined = ((out or "") + "\n" + (err or "")).strip()
+    if rc != 0:
+        blockers.append(
+            f"Emitted bundle failed `lake env lean` elaboration/type check (exit {rc}):\n"
+            f"{combined[-3000:]}"
+        )
+        return {
+            "elaborated": False,
+            "blockers": blockers,
+            "axioms": {},
+            "output": combined[-6000:],
+        }
+    axioms_report: dict[str, list[str]] = {}
+    for declaration in declarations:
+        name = str(declaration["name"]).removeprefix("_root_.")
+        recognized, axioms = parse_print_axioms(combined, decl_name=name)
+        if not recognized:
+            blockers.append(
+                f"`#print axioms` produced no report line for `{name}`; "
+                "the emitted declaration was not audited."
+            )
+            continue
+        bad = [a for a in axioms if a not in store.STANDARD_AXIOMS]
+        if bad:
+            blockers.append(
+                f"`{name}` depends on non-standard axioms in the emitted bundle: {bad}."
+            )
+        axioms_report[name] = axioms
+    return {
+        "elaborated": True,
+        "blockers": blockers,
+        "axioms": axioms_report,
+        "output": combined[-6000:],
+    }
+
+
 def render_disclosure(provenance: dict[str, Any]) -> str:
     """The AI-disclosure block Mathlib's contribution rules ask for."""
     attempts = provenance["attempts"]
-    models = sorted(attempts["by_model"]) or ["unspecified"]
-    verified = "yes" if provenance["verification_current"] else "no — unverified export"
-    dependencies = provenance.get("dependencies") or []
+    by_model = attempts["by_model"]
+    named = sorted(model for model in by_model if model != "unattributed")
+    models = ", ".join(f"`{model}`" for model in named) if named else "unattributed"
+    unattributed = int((by_model.get("unattributed") or {}).get("total") or 0)
+    if named and unattributed:
+        models += f" (plus {unattributed} unattributed attempt(s))"
+    comparator = provenance.get("comparator") or {}
+    comparator_status = str(comparator.get("status") or "not verified for this challenge")
     lines = [
         f"### AI disclosure (`{AI_DISCLOSURE_LABEL}`)",
         "",
         f"- **Tool:** {TOOL_NAME} (agentic Lean 4 proof search over a Mathlib workspace).",
-        f"- **Models used:** {', '.join(f'`{model}`' for model in models)}.",
+        f"- **Models used:** {models}.",
         f"- **How AI was used:** candidate proofs were generated by the listed models, compiled, "
         f"and recorded in a ledger over {attempts['total']} attempt(s) across "
         f"{len(provenance.get('declarations') or [])} exported declaration(s); the retained proofs "
         "are the candidates the kernel accepted.",
-        f"- **Kernel verification:** `lake build` + `#print axioms` recorded for every exported "
-        f"declaration; comparator verdict: {verified}.",
+        "- **Kernel verification:** `lake env lean` elaboration, `#print axioms` audit and "
+        f"statement type-check of the emitted file; comparator verdict: {comparator_status}.",
         "- **Human review:** REQUIRED BEFORE SUBMITTING — the submitter must read the proof and "
         "understand every step, and must be able to defend the formalisation without the tool.",
     ]
+    dependencies = provenance.get("dependencies") or []
     if dependencies:
         rows = "\n".join(
-            f"| `{item['name']}` | `{item['proof_sha256'][:12]}` | {item['attempts']['total']} | "
+            f"| `{item['name']}` | `{item['module_sha256'][:12]}` | {item['attempts']['total']} | "
             f"{', '.join(sorted(item['attempts']['by_model'])) or '—'} |"
             for item in dependencies
         )
@@ -524,7 +996,7 @@ def render_disclosure(provenance: dict[str, Any]) -> str:
                 "",
                 "Dependency proofs included in this bundle carry their own provenance:",
                 "",
-                "| Declaration | Proof SHA-256 | Attempts | Models |",
+                "| Declaration | Module SHA-256 | Attempts | Models |",
                 "| --- | --- | --- | --- |",
                 rows,
             ]
@@ -537,106 +1009,83 @@ def build_lean_module(
     *,
     docstring: str,
     author: str,
-    namespace: str = "",
     imports: Optional[list[str]] = None,
-    year: Optional[int] = None,
+    modules: Optional[list[dict[str, Any]]] = None,
 ) -> str:
-    """Render the contribution file: header, module docstring, imports, declarations."""
-    lemma = provenance["lemma"]
-    project = provenance["project"]
-    stamp = year or time.gmtime().tm_year
-    declarations = provenance.get("declarations") or []
-    target = next(item for item in declarations if item["role"] == "target")
-    dependencies = [item for item in declarations if item["role"] != "target"]
-
-    modules: list[str] = []
-    for module in list(imports or ["Mathlib"]) + [
-        module
-        for item in [*dependencies, target]
-        for module in _module_imports(item.get("proof") or "")
-    ]:
-        if module and module not in modules:
-            modules.append(module)
-    import_lines = "\n".join(f"import {module}" for module in modules)
-
-    pragmas: list[str] = []
-    for item in [*dependencies, target]:
-        for pragma in _module_pragmas(item.get("proof") or "", item["name"]):
-            if pragma not in pragmas:
-                pragmas.append(pragma)
-
-    rendered: list[tuple[dict[str, Any], str]] = [
-        (item, _declaration_text(item.get("proof") or "", item))
-        for item in [*dependencies, target]
-    ]
-
-    bodies: list[str] = []
-    for item, text in rendered[:-1]:
-        statement = str(item.get("statement") or "").strip()
-        type_text = _statement_type(statement, item["name"]) or item["name"]
-        bodies.append(f"/-- `{_final_component(item['name'])}` states `{type_text}`. -/")
-        bodies.append(text)
-        bodies.append("")
-    bodies.append(f"/-- {docstring.strip()} -/")
-    bodies.append(rendered[-1][1])
-    body_text = "\n".join(bodies)
-
-    already_qualified = all(
-        _declared_name(text).startswith(f"{namespace}.") for _, text in rendered
+    """Render the contribution file; ``modules`` carries the verified workspace sources."""
+    if modules is None:
+        raise ValueError("build_lean_module needs the verified workspace modules.")
+    text, _imports = _render_bundle(
+        provenance,
+        modules,
+        docstring=docstring,
+        author=author,
+        imports=_normalize_imports(imports),
     )
-    if namespace and not already_qualified:
-        body_text = f"namespace {namespace}\n\n{body_text}\n\nend {namespace}"
-    if pragmas:
-        body_text = "\n".join(pragmas) + "\n\n" + body_text
-
-    return (
-        f"/-\nCopyright (c) {stamp} {author.strip()}. All rights reserved.\n"
-        "Released under Apache 2.0 license as described in the file LICENSE.\n"
-        f"Authors: {author.strip()}\n-/\n"
-        f"{import_lines}\n\n"
-        "/-!\n"
-        f"# {project['title']}\n\n"
-        f"{docstring.strip()}\n\n"
-        f"Exported by {TOOL_NAME} from project `{project['id']}`; provenance is recorded in "
-        f"`{_final_component(lemma['name'])}.provenance.json`.\n"
-        "-/\n\n"
-        f"{body_text}\n"
-    )
+    return text
 
 
 def render_pr_description(
-    provenance: dict[str, Any], *, blockers: list[str], warnings: list[str], file_name: str
+    provenance: dict[str, Any],
+    *,
+    blockers: list[str],
+    warnings: list[str],
+    file_name: str,
+    lean_text: str,
 ) -> str:
     lemma = provenance["lemma"]
     attempts = provenance["attempts"]
     dependencies = provenance.get("dependencies") or []
-    rows = "\n".join(
-        f"| `{model}` | {stats['total']} | {stats['proved']} |"
-        for model, stats in sorted(attempts["by_model"].items())
-    ) or "| — | 0 | 0 |"
-    accepted = "accepted" if provenance["verification_current"] else "not verified for this challenge"
-    proof_display = textwrap.dedent(str(provenance.get("proof") or "")).strip("\n")
-    status_line = (
-        "Ready to open as a pull request."
-        if not blockers
-        else "DRAFT — resolve the blockers below before opening a pull request."
+    comparator = provenance.get("comparator") or {}
+    comparator_status = str(
+        comparator.get("status")
+        or ("accepted" if provenance.get("verification_current") else "not verified for this challenge")
     )
+    rows = (
+        "\n".join(
+            f"| `{model}` | {stats['total']} | {stats['proved']} |"
+            for model, stats in sorted(attempts["by_model"].items())
+        )
+        or "| — | 0 | 0 |"
+    )
+    if blockers:
+        status_line = "DRAFT — resolve the blockers below before opening a pull request."
+    elif provenance.get("verification_current"):
+        status_line = "Ready to open as a pull request."
+    else:
+        status_line = (
+            "DRAFT — comparator did not verify this declaration; review the comparator row and "
+            "warnings before opening a pull request."
+        )
+    proof_display = lean_text.rstrip()
     dependency_section = ""
     if dependencies:
         listed = "\n".join(
-            f"| `{item['name']}` | `{item['proof_sha256'][:12]}` | {', '.join(item['axioms']) or 'none'} |"
+            "| `{}` | `{}` | {} |".format(
+                item["name"],
+                item["module_sha256"][:12],
+                ", ".join(item["axioms"]) or "none",
+            )
             for item in dependencies
         )
-        dependency_section = f"""
-## Included dependencies
-
-| Declaration | Proof SHA-256 | Axioms |
-| --- | --- | --- |
-{listed}
-"""
+        dependency_section = (
+            "\n## Included dependencies\n\n"
+            "| Declaration | Module SHA-256 | Axioms |\n"
+            "| --- | --- | --- |\n"
+            f"{listed}\n"
+        )
+    module_rows = "\n".join(
+        "| `{}` | `{}` | `{}` |".format(item["module"], item["path"], item["sha256"])
+        for item in provenance.get("modules") or []
+    )
+    axioms_cell = ", ".join("`{}`".format(a) for a in lemma.get("axioms") or []) or "none"
+    blockers_md = "\n".join(f"- {item}" for item in blockers) if blockers else "- none"
+    warnings_md = "\n".join(f"- {item}" for item in warnings) if warnings else "- none"
+    summary_statement = _statement_summary(str(lemma["statement"]), lemma["name"])
+    disclosure = render_disclosure(provenance)
     return f"""## Summary
 
-`{lemma['name']}`: {_statement_type(str(lemma['statement']), lemma['name'])}
+`{lemma['name']}`: {summary_statement}
 
 Project `{provenance['project']['id']}` — {status_line}
 
@@ -650,13 +1099,20 @@ Project `{provenance['project']['id']}` — {status_line}
 
 | Check | Result |
 | --- | --- |
-| Kernel build | `lake build` accepted |
-| Axioms (recorded by `#print axioms`) | {', '.join(f'`{a}`' for a in lemma.get('axioms') or []) or 'none'} |
-| Comparator | {accepted} |
+| Export-time `lake env lean` elaboration | passed |
+| Statement type check (`example ... := <name>`) | passed |
+| Axioms (audited by `#print axioms` on the emitted file) | {axioms_cell} |
+| Comparator | {comparator_status} |
 | Challenge SHA-256 | `{provenance['project']['challenge_sha256']}` |
-| Proof SHA-256 | `{lemma['proof_sha256']}` |
+| Target module SHA-256 | `{lemma.get('module_sha256', '')}` |
 
-{render_disclosure(provenance)}
+### Verified workspace modules
+
+| Module | Path | SHA-256 |
+| --- | --- | --- |
+{module_rows}
+
+{disclosure}
 
 ## Provenance
 
@@ -670,11 +1126,11 @@ Full machine-readable record: `{file_name}`.
 
 ## Blockers
 
-{chr(10).join(f'- {item}' for item in blockers) if blockers else '- none'}
+{blockers_md}
 
 ## Warnings
 
-{chr(10).join(f'- {item}' for item in warnings) if warnings else '- none'}
+{warnings_md}
 """
 
 
@@ -691,83 +1147,183 @@ def export_bundle(
     docstring: str,
     author: str,
     namespace: str = "",
-    imports: Optional[list[str]] = None,
+    imports: Any = None,
     include_dependencies: bool = True,
     allow_unverified: bool = False,
+    overwrite: bool = False,
+    runner: Optional[LeanRunner] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Write the Lean file, provenance JSON and PR body; never writes when a blocker remains."""
     if namespace and not _NAMESPACE_RE.match(namespace):
         raise ValueError(f"Invalid Lean namespace: {namespace!r}")
-    for module in imports or []:
-        if not _MODULE_RE.match(module):
-            raise ValueError(f"Invalid import module name: {module!r}")
+    imports_list = _normalize_imports(imports)
+    r = runner or LeanRunner(load_runner_config())
+    provenance, modules, blockers = _collect_provenance(
+        project_id, lemma_ref, runner=r, db_path=db_path
+    )
+    warnings: list[str] = []
+    project = provenance["project"]
+    lemma = provenance["lemma"]
+    target_name = str(lemma["name"]).removeprefix("_root_.")
 
-    provenance = collect_provenance(project_id, lemma_ref, db_path=db_path)
-    if not include_dependencies:
-        provenance["dependencies"] = []
-        provenance["declarations"] = [
-            item for item in provenance["declarations"] if item["role"] == "target"
-        ]
-        provenance["attempts"] = _merge_attempt_summaries(
-            [item["attempts"] for item in provenance["declarations"]]
+    if namespace and not target_name.startswith(namespace + "."):
+        raise ValueError(
+            f"namespace {namespace!r} does not prefix the verified declaration name {target_name!r}; "
+            "workspace exports keep the declared constant name unchanged."
         )
+    for label, value in (
+        ("author", author),
+        ("docstring", docstring),
+        ("project title", project["title"]),
+    ):
+        if _COMMENT_DELIM_RE.search(str(value or "")):
+            blockers.append(f"`{label}` must not contain Lean comment delimiters (`/-` or `-/`).")
+
+    module_rels = {module["rel_path"] for module in modules}
+    for module in imports_list or []:
+        local_rel = _workspace_rel_path_for_module(module)
+        if local_rel is not None and local_rel not in module_rels:
+            blockers.append(
+                f"`imports` names workspace-local module `{module}`, which is not imported by the "
+                "verified target and therefore not bundled."
+            )
+
     report = audit_provenance(
         provenance, docstring=docstring, author=author, allow_unverified=allow_unverified
     )
+    blockers.extend(report["blockers"])
+    warnings.extend(report["warnings"])
+
+    if not include_dependencies:
+        omitted_deps = provenance.get("dependencies") or []
+        omitted_modules = [
+            module["module"]
+            for module in provenance.get("modules") or []
+            if module["path"] != lemma.get("module_path")
+        ]
+        if omitted_deps or omitted_modules:
+            names = ", ".join(f"`{item['name']}`" for item in omitted_deps) or ", ".join(
+                f"`{item}`" for item in omitted_modules
+            )
+            blockers.append(
+                f"`include_dependencies=False` would omit required local dependencies: {names}. "
+                "Set include_dependencies=True to bundle the imported workspace modules."
+            )
+
+    token_blockers: list[str] = []
+    for module in modules:
+        token_blockers.extend(_audit_module_tokens(module["rel_path"], module["source"]))
+    blockers.extend(token_blockers)
+
+    if (provenance.get("comparator") or {}).get("status") == "not checked by comparator (non-root lemma)":
+        warnings.append(
+            "Comparator only checks the project's root theorems; this bundle is a non-root sublemma "
+            "and is verified by the export-time Lean audit instead."
+        )
+
+    verification = provenance.get("verification") or {}
+    manifest = verification.get("solution_files")
+    if (
+        provenance.get("verification_current")
+        and not (isinstance(manifest, dict) and manifest)
+        and any(module["path"] != "src/Main.lean" for module in provenance.get("modules") or [])
+    ):
+        warnings.append(
+            "The accepted verification receipt has no per-file solution manifest; only "
+            "`src/Main.lean` is hash-bound. Re-run `proof_verify` to bind dependency modules; "
+            "the export-time Lean audit still re-checks the emitted bundle."
+        )
+
+    attempts = provenance["attempts"]
+    unattributed = int((attempts["by_model"].get("unattributed") or {}).get("total") or 0)
+    if unattributed:
+        warnings.append(
+            f"{unattributed} attempt(s) have no recorded model; pass `model` to `submit_lemma` / "
+            "`proof_submit_lemma` so the AI disclosure is complete."
+        )
+    elif attempts["total"] == 0:
+        warnings.append("No attempt history recorded; the AI disclosure lists no contributing model.")
+
+    bundle_dir = Path(out_dir) / target_name
+    if bundle_dir.exists() and any(bundle_dir.iterdir()) and not overwrite:
+        raise ValueError(
+            f"Bundle directory {bundle_dir} already exists; pass overwrite=True to replace it."
+        )
+
+    lean_text = ""
+    external_imports: list[str] = []
+    if modules:
+        lean_text, external_imports = _render_bundle(
+            provenance,
+            modules,
+            docstring=docstring,
+            author=author,
+            imports=imports_list,
+        )
+
+    audit: Optional[dict[str, Any]] = None
+    if not blockers and lean_text:
+        audit = _lean_audit_bundle(r, str(project["workspace_path"]).rstrip("/"), lean_text, provenance)
+        blockers.extend(audit["blockers"])
+
     result: dict[str, Any] = {
-        "project_id": project_id,
-        "lemma": provenance["lemma"]["name"],
-        "blockers": report["blockers"],
-        "warnings": report["warnings"],
+        "project_id": project["id"],
+        "lemma": lemma["name"],
+        "blockers": blockers,
+        "warnings": warnings,
         "files": {},
         "written": False,
+        "dependencies": [item["name"] for item in provenance.get("dependencies") or []],
+        "verification_current": bool(provenance.get("verification_current")),
+        "comparator": provenance.get("comparator"),
+        "modules": [item["module"] for item in provenance.get("modules") or []],
+        "audit": ({"elaborated": audit["elaborated"], "axioms": audit["axioms"]} if audit else None),
     }
-    if report["blockers"]:
+    if blockers:
         return result
 
-    lean_text = build_lean_module(
-        provenance,
-        docstring=docstring,
-        author=author,
-        namespace=namespace,
-        imports=imports,
-    )
-    base = _final_component(provenance["lemma"]["name"])
+    stem = _bundle_file_stem(target_name)
+    lean_name = f"{stem}.lean"
+    provenance_name = f"{stem}.provenance.json"
     provenance["export"] = {
         "schema": EXPORT_SCHEMA_VERSION,
-        "file": f"{base}.lean",
+        "file": lean_name,
         "lean_sha256": _sha256(lean_text),
         "namespace": namespace,
-        "imports": imports or ["Mathlib"],
+        "imports": external_imports or ["Mathlib"],
         "dependencies": [item["name"] for item in provenance.get("dependencies") or []],
+        "modules": [item["path"] for item in provenance.get("modules") or []],
         "docstring": docstring,
         "author": author,
         "allow_unverified": allow_unverified,
         "verification_issue": provenance.get("verification_issue"),
-        "blockers": report["blockers"],
-        "warnings": report["warnings"],
+        "blockers": blockers,
+        "warnings": warnings,
+        "lean_audit": {
+            "elaborated": bool(audit and audit.get("elaborated")),
+            "axioms": audit.get("axioms") if audit else {},
+        },
     }
-    target = Path(out_dir)
-    target.mkdir(parents=True, exist_ok=True)
+    bundle_dir.mkdir(parents=True, exist_ok=True)
     files = {
-        "lean": _write(target / f"{base}.lean", lean_text),
+        "lean": _write(bundle_dir / lean_name, lean_text),
         "provenance": _write(
-            target / f"{base}.provenance.json",
+            bundle_dir / provenance_name,
             json.dumps(provenance, indent=2, ensure_ascii=False) + "\n",
         ),
         "pr_description": _write(
-            target / "PR_DESCRIPTION.md",
+            bundle_dir / "PR_DESCRIPTION.md",
             render_pr_description(
                 provenance,
-                blockers=report["blockers"],
-                warnings=report["warnings"],
-                file_name=f"{base}.provenance.json",
+                blockers=blockers,
+                warnings=warnings,
+                file_name=provenance_name,
+                lean_text=lean_text,
             ),
         ),
     }
     result["files"] = files
+    result["bundle_dir"] = str(bundle_dir)
     result["written"] = True
-    result["dependencies"] = provenance["export"]["dependencies"]
-    result["verification_current"] = provenance["verification_current"]
     return result

@@ -212,6 +212,131 @@ lemma prime_ge_helper (n : ℕ) : ∃ p : ℕ, n ≤ p ∧ Nat.Prime p :=
             runner.run_bash('rm -rf "$1"', args=[ws], timeout=30)
 
 
+def test_real_export_bundle_with_dependencies_elaborates(pf_db, pf_pkg, tmp_path):
+    """The emitted standalone file compiles in a real Mathlib workspace and checks against its statement."""
+    import json as _json
+
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    proj_mod = importlib.import_module(f"{pf_pkg}.lean_project")
+    export_mod = importlib.import_module(f"{pf_pkg}.export")
+    lsp_mod = importlib.import_module(f"{pf_pkg}.lean_lsp")
+    store = importlib.import_module(f"{pf_pkg}.store")
+
+    runner = runner_mod.LeanRunner(runner_mod.load_runner_config())
+    env = runner.probe_environment()
+    if not env.get("ready") or not env.get("template_ready"):
+        pytest.skip(f"Lean/Mathlib runner unavailable: {env}")
+
+    pid = f"export-e2e-{int(time.time()) % 100000}"
+    challenge = """import Mathlib
+
+theorem export_dvd_add_sum (a b c : ℕ) : a ∣ b → a ∣ c → a ∣ b + c := by
+  sorry
+"""
+    detail = proj_mod.init_project(
+        project_id=pid, title="Export E2E", challenge_code=challenge, runner=runner, db_path=pf_db
+    )
+    ws = detail["workspace_path"]
+    try:
+        store.add_decomposition(
+            project_id=pid,
+            parent_lemma_ref="export_dvd_add_sum",
+            sublemmas=[
+                {
+                    "name": "export_divides_sum",
+                    "module_path": "src/Lemmas/ExportHelper.lean",
+                    "statement": "lemma export_divides_sum (a b c : ℕ) (hb : a ∣ b) (hc : a ∣ c) : a ∣ b + c",
+                }
+            ],
+            db_path=pf_db,
+        )
+        helper_code = """import Mathlib
+
+lemma export_divides_sum (a b c : ℕ) (hb : a ∣ b) (hc : a ∣ c) : a ∣ b + c := by
+  exact dvd_add hb hc
+"""
+        main_code = """import Mathlib
+import Lemmas.ExportHelper
+
+theorem export_dvd_add_sum (a b c : ℕ) : a ∣ b → a ∣ c → a ∣ b + c := by
+  intro hb hc
+  exact export_divides_sum a b c hb hc
+"""
+        helper = proj_mod.submit_lemma(
+            project_id=pid,
+            lemma_ref="export_divides_sum",
+            code=helper_code,
+            model="test/model",
+            runner=runner,
+            db_path=pf_db,
+        )
+        assert helper["accepted"] is True, helper
+        root = proj_mod.submit_lemma(
+            project_id=pid,
+            lemma_ref="export_dvd_add_sum",
+            code=main_code,
+            model="test/model",
+            runner=runner,
+            db_path=pf_db,
+        )
+        assert root["accepted"] is True, root
+
+        out_dir = tmp_path / "export-out"
+        result = export_mod.export_bundle(
+            pid,
+            "export_dvd_add_sum",
+            out_dir,
+            docstring="If `a` divides `b` and `c`, then it divides their sum.",
+            author="Export Test",
+            allow_unverified=True,
+            runner=runner,
+            db_path=pf_db,
+        )
+        assert result["written"] is True, result
+        assert result["audit"]["elaborated"] is True, result
+        bundle = out_dir / "export_dvd_add_sum"
+        lean_path = bundle / "export_dvd_add_sum.lean"
+        text = lean_path.read_text(encoding="utf-8")
+        assert "import Lemmas.ExportHelper" not in text
+        assert text.index("lemma export_divides_sum") < text.index("theorem export_dvd_add_sum")
+        body = (bundle / "PR_DESCRIPTION.md").read_text(encoding="utf-8")
+        assert "test/model" in body
+        assert "export_divides_sum" in _json.dumps(_json.loads((bundle / "export_dvd_add_sum.provenance.json").read_text(encoding="utf-8"))["dependencies"])
+
+        # Independently compile the emitted standalone file, as a Mathlib checkout would.
+        rc, out, err = runner.run_bash(
+            'export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"\nlake env lean "$1"',
+            args=[str(lean_path)],
+            cwd=ws,
+            timeout=420,
+        )
+        assert rc == 0, (out + "\n" + err)[-2000:]
+
+        # A ledger statement that does not match the emitted constant must be rejected by the type check.
+        with store.connect(pf_db) as conn:
+            conn.execute(
+                "UPDATE lemmas SET statement = ? WHERE project_id = ? AND name = ?",
+                ("lemma export_divides_sum : True", pid, "export_divides_sum"),
+            )
+        bad = export_mod.export_bundle(
+            pid,
+            "export_divides_sum",
+            tmp_path / "bad-out",
+            docstring="Advertises a statement the constant does not have.",
+            author="Export Test",
+            allow_unverified=True,
+            runner=runner,
+            db_path=pf_db,
+        )
+        assert bad["written"] is False
+        assert any("lake env lean" in item for item in bad["blockers"]), bad["blockers"]
+        assert not (tmp_path / "bad-out" / "export_divides_sum" / "export_divides_sum.lean").exists()
+    finally:
+        lsp_mod.get_lsp_pool().reset_workspace(ws)
+        if "/proof-finder-workspaces/" in ws and pid in ws:
+            runner.run_bash('rm -rf "$1"', args=[ws], timeout=30)
+
+
 def test_math_python_sandbox_and_math_stack(pf_pkg):
     """Verify math_python runs inside read-only networkless bwrap with sympy/numpy/mpmath/z3."""
     import json as _json

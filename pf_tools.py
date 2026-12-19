@@ -594,6 +594,7 @@ def _handle_submit_lemma(args: dict[str, Any], **kwargs: Any) -> str:
             code=str(args["code"]),
             module_path=args.get("module_path"),
             worker_id=str(args.get("worker_id") or kwargs.get("task_id") or ""),
+            model=str(args.get("model") or "").strip(),
         )
         return _ok(res)
     except Exception as exc:
@@ -704,21 +705,57 @@ def _handle_verify(args: dict[str, Any], **kwargs: Any) -> str:
         return _err(str(exc))
 
 
+def _confine_export_dir(project: dict[str, Any], raw_out_dir: str) -> str:
+    """Resolve `out_dir` inside the project workspace so the tool cannot write anywhere on the host."""
+    import posixpath
+
+    raw = str(raw_out_dir or "").strip()
+    if not raw:
+        raise ValueError("`out_dir` is required: the bundle is written to disk for review.")
+    ws = str(project.get("workspace_path") or "").strip()
+    if not ws:
+        raise ValueError("Project has no workspace_path; cannot resolve `out_dir`.")
+    ws_norm = posixpath.normpath(ws.replace("\\", "/")).rstrip("/")
+    raw_norm = raw.replace("\\", "/")
+    if raw_norm.startswith("/"):
+        candidate = posixpath.normpath(raw_norm)
+    else:
+        candidate = posixpath.normpath(posixpath.join(ws_norm, raw_norm))
+    if candidate != ws_norm and not candidate.startswith(ws_norm + "/"):
+        raise ValueError(
+            "`out_dir` must stay inside the project workspace "
+            f"({ws_norm!r}); got {raw!r}. Pass a relative path such as 'exports'."
+        )
+    return candidate
+
+
 def _handle_export_mathlib(args: dict[str, Any], **kwargs: Any) -> str:
     try:
-        out_dir = str(args.get("out_dir") or "").strip()
-        if not out_dir:
-            return _err("`out_dir` is required: the bundle is written to disk for review.")
+        project_id = str(args["project_id"]).strip()
+        project = store.get_project(project_id)
+        if not project:
+            return _err(f"Project {project_id!r} not found.")
+        out_dir = _confine_export_dir(project, str(args.get("out_dir") or ""))
+        raw_imports = args.get("imports")
+        if isinstance(raw_imports, str):
+            imports = [raw_imports] if raw_imports.strip() else None
+        elif isinstance(raw_imports, (list, tuple)):
+            imports = [str(item) for item in raw_imports]
+        elif raw_imports is None:
+            imports = None
+        else:
+            return _err("`imports` must be a list of module names or a single module name.")
         res = export_bundle(
-            project_id=str(args["project_id"]).strip(),
+            project_id=project_id,
             lemma_ref=str(args["lemma"]).strip(),
             out_dir=out_dir,
             docstring=str(args.get("docstring") or ""),
             author=str(args.get("author") or ""),
             namespace=str(args.get("namespace") or "").strip(),
-            imports=list(args.get("imports") or []) or None,
+            imports=imports,
             include_dependencies=bool(args.get("include_dependencies", True)),
             allow_unverified=bool(args.get("allow_unverified", False)),
+            overwrite=bool(args.get("overwrite", False)),
         )
         return _ok(res)
     except Exception as exc:
@@ -1009,6 +1046,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                     "lemma": {"type": "string", "description": "Lemma id or declaration name."},
                     "code": {"type": "string", "description": "Complete Lean module source proving the lemma without sorry."},
                     "module_path": {"type": "string", "description": "Optional path under src/*.lean (defaults to the lemma's module_path)."},
+                    "model": {"type": "string", "description": "Model that produced this submission; recorded on the attempt for AI-disclosure and provenance."},
                 },
                 "required": ["project_id", "lemma", "code"],
             },
@@ -1098,18 +1136,25 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
             "name": "proof_export_mathlib",
             "description": (
                 "Turn a proved lemma into a Mathlib contribution bundle: a lint-gated `<Name>.lean` "
-                "(copyright header, docstring, dependencies), a machine-readable provenance record, "
+                "built from the verified workspace files on disk, a machine-readable provenance record, "
                 "and a pull-request body containing the AI-disclosure block Mathlib requires. "
-                "Refuses to write when the lemma or any exported dependency is unproved, contains "
-                "`sorry`, carries non-standard axioms, changed after the accepted comparator run that "
-                "covered it, or violates Mathlib naming conventions."
+                "The emitted Lean is elaborated and `#print axioms`-audited with `lake env lean`, and "
+                "every exported declaration's type is checked against its recorded statement before "
+                "anything is written. Refuses when the workspace files changed after the accepted "
+                "comparator run, the lemma or an included dependency is unproved or contains `sorry`, "
+                "carries non-standard axioms, or violates Mathlib naming conventions. Writes into "
+                "`<out_dir>/<qualified_name>/` and refuses to overwrite an existing bundle unless "
+                "`overwrite` is true. `out_dir` is resolved inside the project workspace."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string", "description": "Project slug."},
-                    "lemma": {"type": "string", "description": "Lemma id or bare declaration name."},
-                    "out_dir": {"type": "string", "description": "Directory to write the bundle into."},
+                    "lemma": {"type": "string", "description": "Lemma id or declaration name."},
+                    "out_dir": {
+                        "type": "string",
+                        "description": "Bundle output directory, relative to the project workspace; absolute paths must stay inside the workspace.",
+                    },
                     "docstring": {
                         "type": "string",
                         "description": "Docstring for the declaration; describe the statement, not the proof.",
@@ -1117,20 +1162,24 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                     "author": {"type": "string", "description": "Copyright holder for the file header."},
                     "namespace": {
                         "type": "string",
-                        "description": "Optional Lean namespace, e.g. `Nat` or `Finset`.",
+                        "description": "Optional namespace prefix that must already match the verified declaration's namespace.",
                     },
                     "imports": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Modules to import; defaults to `Mathlib`.",
+                        "description": "Additional modules to import; workspace-local modules are resolved automatically and defaults to `Mathlib`.",
                     },
                     "include_dependencies": {
                         "type": "boolean",
-                        "description": "Include project lemmas the proof mentions, dependencies first (default true).",
+                        "description": "Bundle the workspace helper modules the target imports, dependencies first (default true). Omitting required helpers is refused.",
                     },
                     "allow_unverified": {
                         "type": "boolean",
-                        "description": "Preview without a comparator verdict; downgrades that gate to a warning (default false).",
+                        "description": "Preview without a comparator verdict; downgrades that gate to a warning and labels the bundle DRAFT (default false).",
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "Replace an existing bundle directory for the same declaration (default false).",
                     },
                 },
                 "required": ["project_id", "lemma", "out_dir", "docstring", "author"],

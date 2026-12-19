@@ -621,6 +621,7 @@ def submit_lemma(
     code: str,
     module_path: Optional[str] = None,
     worker_id: str = "",
+    model: str = "",
     runner: Optional[LeanRunner] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -688,6 +689,7 @@ def submit_lemma(
             outcome="failed",
             lesson=combined_build[-600:],
             worker_id=worker_id,
+            model=model,
             error_count=1,
             duration_ms=elapsed_ms,
             code=code,
@@ -717,6 +719,7 @@ def submit_lemma(
             outcome="failed",
             lesson=reason,
             worker_id=worker_id,
+            model=model,
             sorry_count=1 if "sorryAx" in disallowed else 0,
             error_count=1,
             duration_ms=elapsed_ms,
@@ -754,6 +757,7 @@ def submit_lemma(
         outcome="proved",
         lesson=f"Accepted with axioms: {axioms}",
         worker_id=worker_id,
+        model=model,
         duration_ms=elapsed_ms,
         code=code.rstrip() + "\n",
         db_path=db_path,
@@ -1234,6 +1238,31 @@ def reconcile_running_verification(
     return running
 
 
+def _solution_files_manifest(r: LeanRunner, ws: str) -> dict[str, str]:
+    """Hash every solution source file so a verification receipt covers the whole build, not just Main.lean."""
+    ws = ws.rstrip("/")
+    try:
+        rc, out, _ = r.run_bash(
+            'find src -type f -name "*.lean" 2>/dev/null | LC_ALL=C sort',
+            cwd=ws,
+            timeout=30,
+        )
+    except Exception:
+        return {}
+    if rc != 0:
+        return {}
+    manifest: dict[str, str] = {}
+    for raw in out.splitlines():
+        rel = raw.strip()
+        if not rel.startswith("src/") or not rel.endswith(".lean") or ".." in rel.split("/"):
+            continue
+        try:
+            manifest[rel] = r.file_sha256(f"{ws}/{rel}")
+        except Exception:
+            continue
+    return manifest
+
+
 def start_comparator(
     *,
     project_id: str,
@@ -1276,6 +1305,7 @@ def start_comparator(
         )
 
     solution_sha = r.file_sha256(f"{ws}/src/Main.lean") if r.path_exists(f"{ws}/src/Main.lean") else ""
+    solution_files = _solution_files_manifest(r, ws)
     ts = int(time.time())
     log_path = f"{ws}/logs/comparator-{mode}-{ts}.log"
 
@@ -1285,6 +1315,7 @@ def start_comparator(
         challenge_sha256=integrity["current_sha256"],
         solution_sha256=solution_sha,
         log_path=log_path,
+        solution_files=solution_files,
         db_path=db_path,
     )
     vid = verif["id"]
