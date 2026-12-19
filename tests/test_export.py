@@ -424,14 +424,15 @@ def test_export_refuses_when_a_dependency_changed_after_verification(pf_db, pf_p
     assert "src/Lemmas/DividesSum.lean" in joined
 
 
-def test_export_warns_on_legacy_receipt_without_manifest(pf_db, pf_pkg, tmp_path):
+def test_export_blocks_legacy_receipt_without_manifest_when_dependencies_exist(pf_db, pf_pkg, tmp_path):
     store, export_mod = _modules(pf_pkg)
     _project_with_dependency(store, pf_db, tmp_path, manifest=False)
 
     result = _export(export_mod, pf_db, tmp_path, FakeRunner())
 
-    assert result["written"], result
-    assert any("per-file solution manifest" in item for item in result["warnings"])
+    assert result["written"] is False
+    assert result["files"] == {}
+    assert any("per-file solution manifest" in item for item in result["blockers"])
 
 
 def test_export_rejects_a_disproof_receipt_as_proof_verification(pf_db, pf_pkg, tmp_path):

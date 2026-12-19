@@ -1248,10 +1248,9 @@ def export_bundle(
         and not (isinstance(manifest, dict) and manifest)
         and any(module["path"] != "src/Main.lean" for module in provenance.get("modules") or [])
     ):
-        warnings.append(
-            "The accepted verification receipt has no per-file solution manifest; only "
-            "`src/Main.lean` is hash-bound. Re-run `proof_verify` to bind dependency modules; "
-            "the export-time Lean audit still re-checks the emitted bundle."
+        blockers.append(
+            "The accepted verification receipt has no per-file solution manifest; dependency "
+            "modules are not hash-bound. Re-run `proof_verify` on the retained workspace."
         )
 
     attempts = provenance["attempts"]
