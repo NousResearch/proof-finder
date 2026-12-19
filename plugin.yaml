@@ -33,6 +33,7 @@ provides_tools:
   - proof_submit_lemma
   - proof_submit_disproof
   - proof_verify
+  - proof_export_mathlib
 provides_hooks:
   - kanban_task_completed
   - kanban_task_blocked
