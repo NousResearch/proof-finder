@@ -1134,9 +1134,15 @@ Full machine-readable record: `{file_name}`.
 """
 
 
-def _write(path: Path, text: str) -> str:
-    path.write_text(text, encoding="utf-8")
-    return str(path)
+def _bundle_path(base: str, leaf: str) -> str:
+    """Join bundle paths with POSIX separators so WSL paths survive a Windows host."""
+    return f"{base.rstrip('/')}/{leaf}"
+
+
+def _write(runner: LeanRunner, path: str, text: str) -> str:
+    """Write through the runner so WSL gets the file inside the distro and line endings stay LF."""
+    runner.write_text(path, text)
+    return path
 
 
 def export_bundle(
@@ -1172,6 +1178,19 @@ def export_bundle(
             f"namespace {namespace!r} does not prefix the verified declaration name {target_name!r}; "
             "workspace exports keep the declared constant name unchanged."
         )
+
+    stem = _bundle_file_stem(target_name)
+    lean_name = f"{stem}.lean"
+    provenance_name = f"{stem}.provenance.json"
+    bundle_dir_text = _bundle_path(str(out_dir), target_name)
+    if not overwrite and any(
+        r.path_exists(_bundle_path(bundle_dir_text, name))
+        for name in (lean_name, provenance_name, "PR_DESCRIPTION.md")
+    ):
+        raise ValueError(
+            f"Bundle directory {bundle_dir_text} already exists; pass overwrite=True to replace it."
+        )
+
     for label, value in (
         ("author", author),
         ("docstring", docstring),
@@ -1245,12 +1264,6 @@ def export_bundle(
     elif attempts["total"] == 0:
         warnings.append("No attempt history recorded; the AI disclosure lists no contributing model.")
 
-    bundle_dir = Path(out_dir) / target_name
-    if bundle_dir.exists() and any(bundle_dir.iterdir()) and not overwrite:
-        raise ValueError(
-            f"Bundle directory {bundle_dir} already exists; pass overwrite=True to replace it."
-        )
-
     lean_text = ""
     external_imports: list[str] = []
     if modules:
@@ -1305,15 +1318,16 @@ def export_bundle(
             "axioms": audit.get("axioms") if audit else {},
         },
     }
-    bundle_dir.mkdir(parents=True, exist_ok=True)
     files = {
-        "lean": _write(bundle_dir / lean_name, lean_text),
+        "lean": _write(r, _bundle_path(bundle_dir_text, lean_name), lean_text),
         "provenance": _write(
-            bundle_dir / provenance_name,
+            r,
+            _bundle_path(bundle_dir_text, provenance_name),
             json.dumps(provenance, indent=2, ensure_ascii=False) + "\n",
         ),
         "pr_description": _write(
-            bundle_dir / "PR_DESCRIPTION.md",
+            r,
+            _bundle_path(bundle_dir_text, "PR_DESCRIPTION.md"),
             render_pr_description(
                 provenance,
                 blockers=blockers,
@@ -1324,6 +1338,6 @@ def export_bundle(
         ),
     }
     result["files"] = files
-    result["bundle_dir"] = str(bundle_dir)
+    result["bundle_dir"] = bundle_dir_text
     result["written"] = True
     return result

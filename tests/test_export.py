@@ -70,6 +70,11 @@ class FakeRunner:
     def read_text(self, path):
         return Path(path).read_text(encoding="utf-8")
 
+    def write_text(self, path, text):
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8", newline="\n")
+
     def file_sha256(self, path):
         return _sha_file(Path(path))
 
@@ -1036,3 +1041,58 @@ def test_submit_lemma_tool_handler_forwards_model(pf_db, pf_pkg, monkeypatch):
     )
     assert payload["accepted"] is True
     assert captured["model"] == "deepseek/deepseek-v4.1"
+
+
+def test_export_bundle_uses_runner_write_text_with_posix_paths(pf_db, pf_pkg, tmp_path):
+    store, export_mod = _modules(pf_pkg)
+    _project(store, pf_db, tmp_path)
+
+    class RecordingWslRunner(FakeRunner):
+        mode = "wsl"
+
+        def __init__(self):
+            super().__init__()
+            self.written: dict[str, str] = {}
+
+        def write_text(self, path, text):
+            self.written[path] = text
+            super().write_text(path, text)
+
+    runner = RecordingWslRunner()
+    result = _export(export_mod, pf_db, tmp_path, runner)
+
+    assert result["written"], result
+    expected_dir = f"{tmp_path / 'out'}/dvd_add_closure"
+    assert result["bundle_dir"] == expected_dir
+    assert set(runner.written) == {
+        f"{expected_dir}/dvd_add_closure.lean",
+        f"{expected_dir}/dvd_add_closure.provenance.json",
+        f"{expected_dir}/PR_DESCRIPTION.md",
+    }
+    lean_path = Path(result["files"]["lean"])
+    assert lean_path.read_bytes() == runner.written[str(lean_path)].encode("utf-8")
+    assert _read_json(Path(result["files"]["provenance"]))["export"]["lean_sha256"] == hashlib.sha256(
+        lean_path.read_bytes()
+    ).hexdigest()
+
+
+def test_confine_export_dir_handles_windows_and_wsl_workspace_paths(pf_pkg):
+    tools = importlib.import_module(f"{pf_pkg}.pf_tools")
+    windows = {"workspace_path": r"C:\Users\Hasan\proof-finder-workspaces\proj"}
+    assert (
+        tools._confine_export_dir(windows, "exports")
+        == "C:/Users/Hasan/proof-finder-workspaces/proj/exports"
+    )
+    assert (
+        tools._confine_export_dir(windows, r"C:\Users\Hasan\proof-finder-workspaces\proj\out")
+        == "C:/Users/Hasan/proof-finder-workspaces/proj/out"
+    )
+    with pytest.raises(ValueError):
+        tools._confine_export_dir(windows, r"C:\Users\Hasan\elsewhere")
+    wsl = {"workspace_path": "/home/hasan/proof-finder-workspaces/proj"}
+    assert (
+        tools._confine_export_dir(wsl, "exports")
+        == "/home/hasan/proof-finder-workspaces/proj/exports"
+    )
+    with pytest.raises(ValueError):
+        tools._confine_export_dir(wsl, r"C:\escape")

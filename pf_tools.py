@@ -717,7 +717,7 @@ def _confine_export_dir(project: dict[str, Any], raw_out_dir: str) -> str:
         raise ValueError("Project has no workspace_path; cannot resolve `out_dir`.")
     ws_norm = posixpath.normpath(ws.replace("\\", "/")).rstrip("/")
     raw_norm = raw.replace("\\", "/")
-    if raw_norm.startswith("/"):
+    if raw_norm.startswith("/") or re.match(r"^[A-Za-z]:/", raw_norm):
         candidate = posixpath.normpath(raw_norm)
     else:
         candidate = posixpath.normpath(posixpath.join(ws_norm, raw_norm))
