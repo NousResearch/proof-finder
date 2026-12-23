@@ -497,6 +497,77 @@ def list_projects(db_path: Optional[Path] = None) -> list[dict[str, Any]]:
         return result
 
 
+def get_status_summary(db_path: Optional[Path] = None) -> dict[str, int]:
+    """Return aggregate project, lemma, draft, and active-work counts in a few lightweight SQL queries."""
+    with connect(db_path) as conn:
+        projects_count = int(conn.execute("SELECT COUNT(*) AS n FROM projects").fetchone()["n"])
+        lemma_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN status IN ('proved', 'verified') THEN 1 ELSE 0 END), 0) AS closed
+            FROM lemmas
+            """
+        ).fetchone()
+        running_verifications = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM verifications v
+                JOIN (
+                    SELECT project_id, MAX(id) AS max_id
+                    FROM verifications
+                    GROUP BY project_id
+                ) latest ON v.id = latest.max_id
+                JOIN projects p ON p.id = v.project_id
+                WHERE v.status = 'running'
+                """
+            ).fetchone()["n"]
+        )
+        running_campaigns = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM campaigns c
+                JOIN (
+                    SELECT project_id, MAX(id) AS max_id
+                    FROM campaigns
+                    GROUP BY project_id
+                ) latest ON c.id = latest.max_id
+                JOIN projects p ON p.id = c.project_id
+                WHERE c.status = 'running'
+                """
+            ).fetchone()["n"]
+        )
+        running_paper_runs = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM paper_runs pr
+                JOIN (
+                    SELECT project_id, MAX(id) AS max_id
+                    FROM paper_runs
+                    GROUP BY project_id
+                ) latest ON pr.id = latest.max_id
+                JOIN projects p ON p.id = pr.project_id
+                WHERE pr.status IN ('authoring', 'refereeing', 'revising')
+                """
+            ).fetchone()["n"]
+        )
+        pending_drafts = int(
+            conn.execute("SELECT COUNT(*) AS n FROM challenge_drafts WHERE status = 'proposed'").fetchone()["n"]
+        )
+        return {
+            "projects_count": projects_count,
+            "total_lemmas": int(lemma_row["total"] or 0),
+            "closed_lemmas": int(lemma_row["closed"] or 0),
+            "running_verifications": running_verifications,
+            "running_campaigns": running_campaigns,
+            "running_paper_runs": running_paper_runs,
+            "pending_drafts": pending_drafts,
+        }
+
+
 def get_project(project_id: str, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
     with connect(db_path) as conn:
         row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()

@@ -57,6 +57,29 @@ const ROUTE = '/proofs'
 const POLL_MS = 4000
 const READ_TIMEOUT_MS = 15_000
 
+const ACTIVE_PAPER_STATUSES = new Set(['authoring', 'refereeing', 'revising'])
+
+function isStatusActive(data) {
+  if (!data) return false
+  if (typeof data.active_work === 'boolean') return data.active_work
+  return Boolean(
+    (data.running_verifications || 0) > 0 ||
+    (data.running_campaigns || 0) > 0 ||
+    (data.running_paper_runs || 0) > 0 ||
+    data.setup_running ||
+    data.environment?.setup?.running
+  )
+}
+
+function isProjectActive(proj) {
+  if (!proj) return false
+  return Boolean(
+    proj.campaign?.status === 'running' ||
+    proj.latest_verification?.status === 'running' ||
+    ACTIVE_PAPER_STATUSES.has(proj.paper_run?.status)
+  )
+}
+
 const DEFAULT_CHALLENGE = `import Mathlib
 
 theorem inf_primes_example : ∀ n : ℕ, ∃ p : ℕ, n ≤ p ∧ Nat.Prime p := by
@@ -2395,11 +2418,13 @@ function LemmaInspector({ project, lemmaId, modelOverride, rest, launchChat, cam
   const [checkResult, setCheckResult] = useState(null)
   const [showImports, setShowImports] = useState(false)
 
+  const lemmaActive = Boolean(campaignRunning || isProjectActive(project))
+
   const lemmaQuery = useQuery({
     queryKey: [ID, 'lemma', lemmaId],
     enabled: Boolean(lemmaId),
     queryFn: () => rest(`/lemmas/${encodeURIComponent(lemmaId)}`, { timeoutMs: READ_TIMEOUT_MS }),
-    refetchInterval: POLL_MS,
+    refetchInterval: lemmaActive ? POLL_MS : false,
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always'
   })
@@ -4568,15 +4593,20 @@ function ProofsPage({ rest, launchChat, storage }) {
   const statusQuery = useQuery({
     queryKey: [ID, 'status'],
     queryFn: () => rest('/status', { timeoutMs: READ_TIMEOUT_MS }),
-    refetchInterval: POLL_MS * 2,
+    refetchInterval: query => (isStatusActive(query?.state?.data) ? POLL_MS * 2 : false),
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always'
   })
 
+  const statusActive = isStatusActive(statusQuery.data)
+
   const projectsQuery = useQuery({
     queryKey: [ID, 'projects'],
     queryFn: () => rest('/projects', { timeoutMs: READ_TIMEOUT_MS }),
-    refetchInterval: POLL_MS,
+    refetchInterval: query =>
+      statusActive || (query?.state?.data?.projects || []).some(p => p.latest_verification?.status === 'running')
+        ? POLL_MS
+        : false,
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always'
   })
@@ -4584,7 +4614,7 @@ function ProofsPage({ rest, launchChat, storage }) {
   const draftsQuery = useQuery({
     queryKey: [ID, 'drafts', 'proposed'],
     queryFn: () => rest('/drafts?status=proposed', { timeoutMs: READ_TIMEOUT_MS }),
-    refetchInterval: POLL_MS,
+    refetchInterval: statusActive ? POLL_MS * 2 : false,
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always'
   })
@@ -4600,7 +4630,7 @@ function ProofsPage({ rest, launchChat, storage }) {
     queryKey: [ID, 'project', effectiveProjectId],
     enabled: Boolean(effectiveProjectId),
     queryFn: () => rest(`/projects/${encodeURIComponent(effectiveProjectId)}`, { timeoutMs: READ_TIMEOUT_MS }),
-    refetchInterval: POLL_MS,
+    refetchInterval: query => (isProjectActive(query?.state?.data?.project) ? POLL_MS : false),
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always'
   })
@@ -4612,7 +4642,7 @@ function ProofsPage({ rest, launchChat, storage }) {
     queryKey: [ID, 'campaign-log', effectiveProjectId],
     enabled: Boolean(effectiveProjectId && project?.campaign),
     queryFn: () => rest(`/projects/${encodeURIComponent(effectiveProjectId)}/campaign/log`, { timeoutMs: READ_TIMEOUT_MS }),
-    refetchInterval: campaignRunning ? 2500 : 12_000,
+    refetchInterval: campaignRunning ? 2500 : false,
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always'
   })
@@ -5246,9 +5276,9 @@ function ProofsPage({ rest, launchChat, storage }) {
 
 function ProofStatusChip({ rest }) {
   const statusQuery = useQuery({
-    queryKey: [ID, 'status'],
-    queryFn: () => rest('/status', { timeoutMs: READ_TIMEOUT_MS }),
-    refetchInterval: POLL_MS * 2,
+    queryKey: [ID, 'status', 'summary'],
+    queryFn: () => rest('/status?include_environment=false', { timeoutMs: READ_TIMEOUT_MS }),
+    refetchInterval: query => (isStatusActive(query?.state?.data) ? POLL_MS * 2 : false),
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always'
   })
@@ -5284,7 +5314,7 @@ function ProofDraftCard({ draftId, initialDraft, rest, launchChat, modelOverride
     queryKey: [ID, 'draft', draftId],
     enabled: Boolean(draftId),
     queryFn: () => rest(`/drafts/${encodeURIComponent(draftId)}`, { timeoutMs: READ_TIMEOUT_MS }),
-    refetchInterval: POLL_MS * 2,
+    refetchInterval: false,
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always'
   })
@@ -5700,7 +5730,7 @@ function ProofStatusDirectiveCard({ attrs, rest, storage }) {
     queryKey: [ID, 'project', projectId],
     enabled: Boolean(projectId),
     queryFn: () => rest(`/projects/${encodeURIComponent(projectId)}`, { timeoutMs: READ_TIMEOUT_MS }),
-    refetchInterval: POLL_MS * 2,
+    refetchInterval: query => (isProjectActive(query?.state?.data?.project) ? POLL_MS * 2 : false),
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: 'always'
   })

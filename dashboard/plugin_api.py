@@ -8,8 +8,12 @@ asynchronously and return immediately so hosted routes never hit the 60-second d
 from __future__ import annotations
 
 import base64
+import dataclasses
 import importlib
+import json
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 from typing import Any, Optional
@@ -18,6 +22,83 @@ from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import Response
 
 _PKG = "hermes_proof_finder_pkg"
+
+ENV_CACHE_READY_TTL_SECONDS = 300.0
+ENV_CACHE_UNREADY_TTL_SECONDS = 30.0
+
+_ENV_CACHE_LOCK = threading.Lock()
+_ENV_PROBE_LOCK = threading.Lock()
+_ENV_CACHE: dict[str, Any] = {
+    "key": None,
+    "payload": None,
+    "probed_at": 0.0,
+}
+
+
+def clear_environment_cache() -> None:
+    """Drop any cached Lean environment probe result."""
+    with _ENV_CACHE_LOCK:
+        _ENV_CACHE["key"] = None
+        _ENV_CACHE["payload"] = None
+        _ENV_CACHE["probed_at"] = 0.0
+
+
+def _runner_config_key(cfg: Any) -> str:
+    if dataclasses.is_dataclass(cfg):
+        return json.dumps(dataclasses.asdict(cfg), sort_keys=True, default=repr)
+    if hasattr(cfg, "__dict__"):
+        return json.dumps(vars(cfg), sort_keys=True, default=repr)
+    return repr(cfg)
+
+
+def _setup_stamp(setup: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        bool(setup.get("running")),
+        float(setup.get("started_at") or 0.0),
+        float(setup.get("finished_at") or 0.0),
+        setup.get("ok"),
+    )
+
+
+def _cached_probe_environment(runner_mod: Any, *, force_refresh: bool = False) -> dict[str, Any]:
+    """Probe the Lean runner environment with a TTL cache so status polls do not spawn wsl.exe every tick."""
+    cfg = runner_mod.load_runner_config()
+    probe_fn = getattr(runner_mod.LeanRunner, "probe_environment", None)
+    setup_before = runner_mod.get_setup_state()
+    cache_key = (_runner_config_key(cfg), id(probe_fn), _setup_stamp(setup_before))
+    now = time.monotonic()
+
+    if not force_refresh:
+        with _ENV_CACHE_LOCK:
+            cached = _ENV_CACHE["payload"]
+            if cached is not None and _ENV_CACHE["key"] == cache_key:
+                ttl = ENV_CACHE_READY_TTL_SECONDS if cached.get("ready") else ENV_CACHE_UNREADY_TTL_SECONDS
+                if (now - float(_ENV_CACHE["probed_at"] or 0.0)) < ttl:
+                    return {**cached, "setup": setup_before}
+
+    with _ENV_PROBE_LOCK:
+        setup_now = runner_mod.get_setup_state()
+        cache_key = (_runner_config_key(cfg), id(probe_fn), _setup_stamp(setup_now))
+        now = time.monotonic()
+        if not force_refresh:
+            with _ENV_CACHE_LOCK:
+                cached = _ENV_CACHE["payload"]
+                if cached is not None and _ENV_CACHE["key"] == cache_key:
+                    ttl = ENV_CACHE_READY_TTL_SECONDS if cached.get("ready") else ENV_CACHE_UNREADY_TTL_SECONDS
+                    if (now - float(_ENV_CACHE["probed_at"] or 0.0)) < ttl:
+                        return {**cached, "setup": setup_now}
+
+        r = runner_mod.LeanRunner(cfg)
+        env = r.probe_environment()
+        setup_after = runner_mod.get_setup_state()
+        # Cache under the pre-probe setup stamp so if setup transitioned mid-probe,
+        # the next read sees a new stamp and immediately refreshes instead of serving
+        # a pre-transition probe under the post-transition stamp.
+        with _ENV_CACHE_LOCK:
+            _ENV_CACHE["key"] = cache_key
+            _ENV_CACHE["payload"] = dict(env)
+            _ENV_CACHE["probed_at"] = time.monotonic()
+        return {**env, "setup": setup_after}
 
 
 def _mod(name: str):
@@ -33,29 +114,38 @@ router = APIRouter()
 
 
 @router.get("/status")
-def get_status() -> dict[str, Any]:
+def get_status(
+    include_environment: bool = True,
+    refresh: bool = False,
+) -> dict[str, Any]:
     runner_mod = _mod("runner")
     store_mod = _mod("store")
     lsp_mod = _mod("lean_lsp")
 
-    r = runner_mod.LeanRunner(runner_mod.load_runner_config())
-    env = r.probe_environment()
-    projects = store_mod.list_projects()
-    running_verifications = [
-        p["latest_verification"]
-        for p in projects
-        if p.get("latest_verification") and p["latest_verification"].get("status") == "running"
-    ]
-    total_lemmas = sum(p["lemma_counts"]["total"] for p in projects)
-    closed_lemmas = sum(p["lemma_counts"]["closed"] for p in projects)
-    return {
-        "environment": env,
-        "projects_count": len(projects),
-        "total_lemmas": total_lemmas,
-        "closed_lemmas": closed_lemmas,
-        "running_verifications": len(running_verifications),
+    summary = store_mod.get_status_summary()
+    setup = runner_mod.get_setup_state()
+    setup_running = bool(setup.get("running"))
+    active_work = bool(
+        summary["running_verifications"] > 0
+        or summary["running_campaigns"] > 0
+        or summary["running_paper_runs"] > 0
+        or setup_running
+    )
+    payload: dict[str, Any] = {
+        "projects_count": summary["projects_count"],
+        "total_lemmas": summary["total_lemmas"],
+        "closed_lemmas": summary["closed_lemmas"],
+        "running_verifications": summary["running_verifications"],
+        "running_campaigns": summary["running_campaigns"],
+        "running_paper_runs": summary["running_paper_runs"],
+        "pending_drafts": summary["pending_drafts"],
+        "setup_running": setup_running,
+        "active_work": active_work,
         "active_lsp_workspaces": lsp_mod.get_lsp_pool().active_workspaces(),
     }
+    if include_environment:
+        payload["environment"] = _cached_probe_environment(runner_mod, force_refresh=refresh)
+    return payload
 
 
 @router.post("/setup")

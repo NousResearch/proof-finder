@@ -79,12 +79,12 @@ const stubSdkNames = [
 ]
 
 const stubEvents = []
-// Hooks delegate to a swappable runtime so section 8 can render components across re-renders.
+// Hooks delegate to a swappable runtime so sections 8-9 can render components across re-renders.
 const defaultHooks = {
   useEffect: () => {},
   useMemo: fn => fn(),
   useRef: v => ({ current: v }),
-  useState: v => [v, () => {}],
+  useState: v => [typeof v === 'function' ? v() : v, () => {}],
   useQuery: () => null,
   useMutation: () => null,
   invalidate: () => {}
@@ -102,6 +102,8 @@ sdkStub.STATUSBAR_AREAS = { left: 'statusBar.left', right: 'statusBar.right' }
 sdkStub.TRANSCRIPT_DIRECTIVE_AREA = 'transcript.directive'
 sdkStub.cn = (...xs) => xs.filter(Boolean).join(' ')
 sdkStub.queryClient = { invalidateQueries: q => hooks.invalidate(q) }
+sdkStub.useQueryClient = () => sdkStub.queryClient
+sdkStub.usePluginI18n = () => (k => k)
 sdkStub.host = {
   onEvent: (ev, fn) => { stubEvents.push({ ev, fn }) },
   navigate: () => {},
@@ -147,7 +149,7 @@ const transformed = src
   .replace(/export\s+function\s+layoutProofDagRadial/g, 'function layoutProofDagRadial')
   .replace(/export\s+function\s+layoutProofDag/g, 'function layoutProofDag')
   .replace(/export\s+default\s+/g, 'const __default = ')
-  + '\n__out.default = __default; __out.layoutProofDag = layoutProofDag; __out.layoutProofDagRadial = layoutProofDagRadial; __out.wrapLemmaName = wrapLemmaName; __out.PaperPanel = PaperPanel; __out.pdfInlineUnsupported = pdfInlineUnsupported;\n'
+  + '\n__out.default = __default; __out.layoutProofDag = layoutProofDag; __out.layoutProofDagRadial = layoutProofDagRadial; __out.wrapLemmaName = wrapLemmaName; __out.PaperPanel = PaperPanel; __out.pdfInlineUnsupported = pdfInlineUnsupported; __out.isStatusActive = isStatusActive; __out.isProjectActive = isProjectActive; __out.ProofStatusChip = ProofStatusChip; __out.ProofDraftCard = ProofDraftCard; __out.ProofStatusDirectiveCard = ProofStatusDirectiveCard; __out.LemmaInspector = LemmaInspector; __out.ProofsPage = ProofsPage;\n'
 
 const __out = {}
 vm.runInNewContext(transformed, { __sdk: sdkStub, __react: reactStub, __jsx: jsxStub, __out, console, Math, Map, Set, Array, Number, String, Object, Boolean, Date, encodeURIComponent, URL: TestURL, Blob, atob, navigator: testNavigator })
@@ -464,6 +466,101 @@ const safariSave = findAll(tree, n => n.type === 'a' && n.props?.download)[0]
 assert.ok(safariSave && safariSave.props.href.startsWith('blob:'), 'Safari should get a Save PDF link to the blob')
 assert.equal(safariSave.props.download, 'demo-paper.pdf')
 testNavigator.userAgent = ''
+hooks = defaultHooks
+
+// 9. Verify idle-zero / active-only polling across status chip, ProofsPage, inspector, and chat directive cards.
+const capturedQueries = []
+let mockQueryDataByKey = () => null
+hooks = {
+  ...defaultHooks,
+  useQuery: opts => {
+    capturedQueries.push(opts)
+    return { data: mockQueryDataByKey(opts.queryKey), isLoading: false, isError: false, error: null }
+  },
+  useMutation: () => ({ mutate: () => {}, isPending: false })
+}
+function resolveInterval(opt, data) {
+  return typeof opt.refetchInterval === 'function' ? opt.refetchInterval({ state: { data } }) : opt.refetchInterval
+}
+
+// 9a. Helper predicates.
+assert.equal(__out.isStatusActive(null), false)
+assert.equal(__out.isStatusActive({ projects_count: 5, running_verifications: 0, running_campaigns: 0, running_paper_runs: 0, setup_running: false, active_work: false }), false)
+assert.equal(__out.isStatusActive({ active_work: true }), true)
+assert.equal(__out.isStatusActive({ running_verifications: 1 }), true)
+assert.equal(__out.isStatusActive({ running_campaigns: 1 }), true)
+assert.equal(__out.isStatusActive({ running_paper_runs: 1 }), true)
+assert.equal(__out.isStatusActive({ setup_running: true }), true)
+assert.equal(__out.isStatusActive({ environment: { setup: { running: true } } }), true)
+
+assert.equal(__out.isProjectActive(null), false)
+assert.equal(__out.isProjectActive({ campaign: { status: 'paused' }, latest_verification: { status: 'accepted' }, paper_run: { status: 'approved' } }), false)
+assert.equal(__out.isProjectActive({ campaign: { status: 'running' } }), true)
+assert.equal(__out.isProjectActive({ latest_verification: { status: 'running' } }), true)
+assert.equal(__out.isProjectActive({ paper_run: { status: 'refereeing' } }), true)
+
+// 8b. ProofStatusChip queries lightweight summary (no env probe) and disables polling when idle.
+capturedQueries.length = 0
+const chipPaths = []
+mockQueryDataByKey = () => ({ projects_count: 3, total_lemmas: 10, closed_lemmas: 10, running_verifications: 0, active_work: false })
+__out.ProofStatusChip({ rest: p => { chipPaths.push(p); return Promise.resolve({}) } })
+assert.equal(capturedQueries.length, 1)
+assert.deepEqual([...capturedQueries[0].queryKey], ['proof-finder', 'status', 'summary'])
+await capturedQueries[0].queryFn()
+assert.deepEqual(chipPaths, ['/status?include_environment=false'])
+assert.equal(resolveInterval(capturedQueries[0], { active_work: false, running_verifications: 0 }), false)
+assert.equal(resolveInterval(capturedQueries[0], { active_work: true, running_verifications: 1 }), 8000)
+
+// 8c. ProofDraftCard never polls in the background.
+capturedQueries.length = 0
+mockQueryDataByKey = () => ({ draft: { id: 'd-1', slug: 'demo', title: 'Demo', status: 'proposed', challenge_code: '' } })
+__out.ProofDraftCard({ draftId: 'd-1', rest: async () => ({}), launchChat: () => {}, modelOverride: {}, storage: null })
+assert.equal(capturedQueries.length, 1)
+assert.equal(resolveInterval(capturedQueries[0], { draft: { status: 'proposed' } }), false)
+assert.equal(resolveInterval(capturedQueries[0], { draft: { status: 'locked' } }), false)
+
+// 8d. ProofStatusDirectiveCard stops polling for idle projects and polls while active.
+capturedQueries.length = 0
+mockQueryDataByKey = () => ({ project: { id: 'p-1', title: 'P1', status: 'verified', lemma_counts: { closed: 1, total: 1 }, campaign: { status: 'verified', current_round: 1, max_rounds: 3 } } })
+__out.ProofStatusDirectiveCard({ attrs: { project: 'p-1' }, rest: async () => ({}), storage: null })
+assert.equal(capturedQueries.length, 1)
+assert.equal(resolveInterval(capturedQueries[0], { project: { campaign: { status: 'verified' }, latest_verification: { status: 'accepted' } } }), false)
+assert.equal(resolveInterval(capturedQueries[0], { project: { campaign: { status: 'running' } } }), 8000)
+
+// 8e. LemmaInspector polls only when the project or campaign is active.
+capturedQueries.length = 0
+mockQueryDataByKey = () => ({ lemma: { id: 'p-1:root', name: 'root', status: 'verified', module_path: 'src/Main.lean', axioms: [], attempts: [] } })
+__out.LemmaInspector({ project: { id: 'p-1', campaign: { status: 'paused' }, latest_verification: { status: 'accepted' } }, lemmaId: 'p-1:root', modelOverride: {}, rest: async () => ({}), launchChat: () => {}, campaignRunning: false })
+assert.equal(capturedQueries.length, 1)
+assert.equal(resolveInterval(capturedQueries[0], null), false)
+
+capturedQueries.length = 0
+__out.LemmaInspector({ project: { id: 'p-1', campaign: { status: 'running' } }, lemmaId: 'p-1:root', modelOverride: {}, rest: async () => ({}), launchChat: () => {}, campaignRunning: true })
+assert.equal(capturedQueries.length, 1)
+assert.equal(resolveInterval(capturedQueries[0], null), 4000)
+
+// 8f. ProofsPage disables all polling when idle and enables it when active.
+capturedQueries.length = 0
+const pagePaths = []
+mockQueryDataByKey = key => {
+  if (key?.[1] === 'status') return { active_work: false, environment: { ready: true, runner_mode: 'wsl', wsl_distro: 'Ubuntu', lean_version: '4.35' } }
+  if (key?.[1] === 'projects') return { projects: [{ id: 'p-idle', title: 'Idle', status: 'verified', lemma_counts: { closed: 1, total: 1 } }] }
+  if (key?.[1] === 'drafts') return { drafts: [] }
+  if (key?.[1] === 'project') return { project: { id: 'p-idle', title: 'Idle', status: 'verified', lemma_counts: { closed: 1, total: 1 }, lemmas: [], deps: [], campaign: { id: 1, status: 'verified' }, verifications: [] } }
+  return null
+}
+__out.ProofsPage({ rest: p => { pagePaths.push(p); return Promise.resolve({}) }, launchChat: () => {}, storage: { get: () => 'p-idle', set: () => {} } })
+const pageByKey = Object.fromEntries(capturedQueries.map(q => [q.queryKey[1], q]))
+assert.equal(resolveInterval(pageByKey.status, { active_work: false }), false)
+assert.equal(resolveInterval(pageByKey.status, { active_work: true }), 8000)
+assert.equal(resolveInterval(pageByKey.projects, { projects: [{ latest_verification: { status: 'accepted' } }] }), false)
+assert.equal(resolveInterval(pageByKey.projects, { projects: [{ latest_verification: { status: 'running' } }] }), 4000)
+assert.equal(resolveInterval(pageByKey.drafts, { drafts: [] }), false)
+assert.equal(resolveInterval(pageByKey.project, { project: { campaign: { status: 'verified' }, latest_verification: { status: 'accepted' } } }), false)
+assert.equal(resolveInterval(pageByKey.project, { project: { campaign: { status: 'running' } } }), 4000)
+assert.equal(resolveInterval(pageByKey['campaign-log'], null), false)
+await pageByKey.status.queryFn()
+assert.deepEqual(pagePaths, ['/status'])
 hooks = defaultHooks
 
 console.log('desktop/plugin.js checks passed:', {
