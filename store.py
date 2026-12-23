@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS verifications (
     exit_code INTEGER,
     challenge_sha256 TEXT NOT NULL,
     solution_sha256 TEXT NOT NULL DEFAULT '',
+    solution_files_json TEXT NOT NULL DEFAULT '{}',
     kernels_json TEXT NOT NULL DEFAULT '[]',
     output_tail TEXT NOT NULL DEFAULT '',
     log_path TEXT NOT NULL DEFAULT '',
@@ -294,6 +295,9 @@ def _open_connection(db_path: Optional[Path] = None) -> tuple[sqlite3.Connection
             pr_cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_runs)").fetchall()}
             if "companion_project_ids_json" not in pr_cols:
                 conn.execute("ALTER TABLE paper_runs ADD COLUMN companion_project_ids_json TEXT NOT NULL DEFAULT '[]'")
+            ver_cols = {r[1] for r in conn.execute("PRAGMA table_info(verifications)").fetchall()}
+            if "solution_files_json" not in ver_cols:
+                conn.execute("ALTER TABLE verifications ADD COLUMN solution_files_json TEXT NOT NULL DEFAULT '{}'")
             conn.commit()
             _INITIALIZED_PATHS.add(key)
     return conn, key
@@ -381,6 +385,16 @@ def _row_to_attempt(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else {}
+    except Exception:
+        return {}
+
+
 def _row_to_verification(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
@@ -390,6 +404,7 @@ def _row_to_verification(row: sqlite3.Row) -> dict[str, Any]:
         "exit_code": row["exit_code"],
         "challenge_sha256": row["challenge_sha256"],
         "solution_sha256": row["solution_sha256"],
+        "solution_files": _parse_json_dict(row["solution_files_json"]),
         "kernels": _parse_json_list(row["kernels_json"]),
         "output_tail": row["output_tail"],
         "log_path": row["log_path"],
@@ -903,6 +918,7 @@ def create_verification(
     challenge_sha256: str,
     solution_sha256: str,
     log_path: str,
+    solution_files: Optional[dict[str, str]] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     if mode not in VALID_VERIFICATION_MODES:
@@ -913,10 +929,18 @@ def create_verification(
             """
             INSERT INTO verifications (
                 project_id, mode, status, challenge_sha256, solution_sha256,
-                log_path, started_at
-            ) VALUES (?, ?, 'running', ?, ?, ?, ?)
+                solution_files_json, log_path, started_at
+            ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?)
             """,
-            (project_id, mode, challenge_sha256, solution_sha256, log_path, now),
+            (
+                project_id,
+                mode,
+                challenge_sha256,
+                solution_sha256,
+                json.dumps(dict(solution_files or {}), sort_keys=True),
+                log_path,
+                now,
+            ),
         )
         vid = cur.lastrowid
         row = conn.execute("SELECT * FROM verifications WHERE id = ?", (vid,)).fetchone()
