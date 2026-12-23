@@ -124,3 +124,100 @@ def test_project_dag_attempts_and_verification_gates(pf_db, pf_pkg):
     assert v2_done["status"] == "accepted"
     assert store.get_project("inf-primes")["status"] == "verified"
     assert store.get_lemma(root_id)["status"] == "verified"
+
+
+def test_get_status_summary_tracks_latest_active_work_per_project(pf_db, pf_pkg):
+    store = importlib.import_module(f"{pf_pkg}.store")
+
+    empty = store.get_status_summary()
+    assert empty == {
+        "projects_count": 0,
+        "total_lemmas": 0,
+        "closed_lemmas": 0,
+        "running_verifications": 0,
+        "running_campaigns": 0,
+        "running_paper_runs": 0,
+        "pending_drafts": 0,
+    }
+
+    store.create_project(
+        project_id="sum-demo",
+        title="Summary Demo",
+        description="Status summary test",
+        workspace_path="/tmp/ws/sum-demo",
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256="e" * 64,
+        theorem_names=["thm_a"],
+        root_lemmas=[{"name": "thm_a", "module_path": "src/Main.lean", "statement": "theorem thm_a : True"}],
+    )
+    store.add_decomposition(
+        project_id="sum-demo",
+        parent_lemma_ref="thm_a",
+        sublemmas=[{"name": "helper_1", "statement": "lemma helper_1 : True"}],
+        parent_code="import Mathlib\n",
+    )
+    store.mark_lemma_proved(
+        project_id="sum-demo",
+        lemma_ref="helper_1",
+        code="lemma helper_1 : True := trivial\n",
+        axioms=["propext"],
+    )
+    draft = store.create_challenge_draft(
+        slug="draft-1",
+        title="Draft 1",
+        challenge_code="theorem d : True := by sorry\n",
+        theorem_names=["d"],
+    )
+
+    # An older running verification superseded by a newer accepted one must NOT count as running.
+    store.create_verification(
+        project_id="sum-demo",
+        mode="plain",
+        challenge_sha256="e" * 64,
+        solution_sha256="f" * 64,
+        log_path="/tmp/v-old.log",
+    )
+    v_new = store.create_verification(
+        project_id="sum-demo",
+        mode="plain",
+        challenge_sha256="e" * 64,
+        solution_sha256="f" * 64,
+        log_path="/tmp/v-new.log",
+    )
+    store.finish_verification(
+        verification_id=v_new["id"],
+        status="accepted",
+        exit_code=0,
+        kernels=["lean-default"],
+        output_tail="Your solution is okay!",
+    )
+
+    camp = store.create_campaign(project_id="sum-demo", max_rounds=3, workers_per_round=2)
+    paper = store.create_paper_run(project_id="sum-demo", paper_dir="/tmp/ws/sum-demo/paper")
+
+    busy = store.get_status_summary()
+    assert busy["projects_count"] == 1
+    assert busy["total_lemmas"] == 2
+    assert busy["closed_lemmas"] == 2
+    assert busy["running_verifications"] == 0
+    assert busy["running_campaigns"] == 1
+    assert busy["running_paper_runs"] == 1
+    assert busy["pending_drafts"] == 1
+
+    store.update_campaign(camp["id"], status="paused")
+    store.update_paper_run(paper["id"], status="approved", finished=True)
+    store.update_challenge_draft(draft["id"], status="dismissed")
+    store.create_verification(
+        project_id="sum-demo",
+        mode="paranoid",
+        challenge_sha256="e" * 64,
+        solution_sha256="f" * 64,
+        log_path="/tmp/v-live.log",
+    )
+
+    verifying = store.get_status_summary()
+    assert verifying["running_verifications"] == 1
+    assert verifying["running_campaigns"] == 0
+    assert verifying["running_paper_runs"] == 0
+    assert verifying["pending_drafts"] == 0

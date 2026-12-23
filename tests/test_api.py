@@ -2639,3 +2639,128 @@ def test_submit_lemma_and_disproof_rollback_workspace_on_rejection(pf_db, tmp_pa
     except _subprocess.TimeoutExpired:
         pass
     assert good_path.read_text(encoding="utf-8") == original_code
+
+
+def test_status_endpoint_skips_env_probe_for_summary_and_caches_full_probe(pf_db, monkeypatch):
+    api = _load_api_module()
+    api.clear_environment_cache()
+    store = api._mod("store")
+    store.reset_schema_cache()
+    runner_mod = api._mod("runner")
+
+    probe_calls = {"n": 0}
+    env_ready = {"ready": True}
+    fake_setup = {"running": False, "started_at": 0.0, "finished_at": 0.0, "ok": None, "message": "", "log_tail": ""}
+    fake_now = {"t": 1000.0}
+
+    def _fake_probe(self):
+        probe_calls["n"] += 1
+        return {
+            "ready": env_ready["ready"],
+            "toolchain_ready": True,
+            "template_ready": env_ready["ready"],
+            "runner_mode": "wsl",
+            "wsl_distro": "Ubuntu",
+            "lean_version": "Lean 4.35.0",
+            "setup": dict(fake_setup),
+        }
+
+    monkeypatch.setattr(runner_mod.LeanRunner, "probe_environment", _fake_probe)
+    monkeypatch.setattr(runner_mod, "get_setup_state", lambda: dict(fake_setup))
+    monkeypatch.setattr(api.time, "monotonic", lambda: fake_now["t"])
+
+    store.create_project(
+        project_id="status-cache-demo",
+        title="Status Cache Demo",
+        description="Checks /status summary and caching",
+        workspace_path="/tmp/status-cache-demo",
+        runner_mode="wsl",
+        wsl_distro="Ubuntu",
+        challenge_sha256="a" * 64,
+        theorem_names=["thm"],
+        root_lemmas=[{"name": "thm", "module_path": "src/Main.lean", "statement": "theorem thm : True"}],
+    )
+
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/proof-finder")
+    client = TestClient(app)
+
+    # 1. Summary mode (used by ProofStatusChip) NEVER spawns probe_environment().
+    r_sum = client.get("/api/plugins/proof-finder/status?include_environment=false")
+    assert r_sum.status_code == 200
+    body_sum = r_sum.json()
+    assert probe_calls["n"] == 0
+    assert "environment" not in body_sum
+    assert body_sum["projects_count"] == 1
+    assert body_sum["total_lemmas"] == 1
+    assert body_sum["closed_lemmas"] == 0
+    assert body_sum["active_work"] is False
+
+    # 2. Full /status probes once and serves cached environment on subsequent polls.
+    r1 = client.get("/api/plugins/proof-finder/status")
+    r2 = client.get("/api/plugins/proof-finder/status")
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r1.json()["environment"]["ready"] is True
+    assert probe_calls["n"] == 1
+
+    # 3. Explicit refresh=true bypasses the TTL cache.
+    r3 = client.get("/api/plugins/proof-finder/status?refresh=true")
+    assert r3.status_code == 200
+    assert probe_calls["n"] == 2
+
+    # 4. Advancing clock past READY TTL triggers a fresh probe.
+    fake_now["t"] += api.ENV_CACHE_READY_TTL_SECONDS + 1.0
+    r4 = client.get("/api/plugins/proof-finder/status")
+    assert r4.status_code == 200
+    assert probe_calls["n"] == 3
+
+    # 5. Setup state transition invalidates the cache immediately even within TTL.
+    fake_setup["running"] = True
+    fake_setup["started_at"] = 1234.0
+    r5 = client.get("/api/plugins/proof-finder/status")
+    assert r5.status_code == 200
+    assert r5.json()["setup_running"] is True
+    assert r5.json()["active_work"] is True
+    assert r5.json()["environment"]["setup"]["running"] is True
+    assert probe_calls["n"] == 4
+
+    # 6. Summary mode tracks active_work across setup, campaigns, verifications, and paper runs.
+    fake_setup["running"] = False
+    fake_setup["finished_at"] = 1250.0
+    fake_setup["ok"] = True
+    assert client.get("/api/plugins/proof-finder/status?include_environment=false").json()["active_work"] is False
+
+    camp = store.create_campaign(project_id="status-cache-demo", max_rounds=2, workers_per_round=1)
+    body_camp = client.get("/api/plugins/proof-finder/status?include_environment=false").json()
+    assert body_camp["running_campaigns"] == 1
+    assert body_camp["active_work"] is True
+    store.update_campaign(camp["id"], status="paused")
+    assert client.get("/api/plugins/proof-finder/status?include_environment=false").json()["active_work"] is False
+
+    paper = store.create_paper_run(project_id="status-cache-demo", paper_dir="/tmp/status-cache-demo/paper")
+    body_paper = client.get("/api/plugins/proof-finder/status?include_environment=false").json()
+    assert body_paper["running_paper_runs"] == 1
+    assert body_paper["active_work"] is True
+    store.update_paper_run(paper["id"], status="approved", finished=True)
+    assert client.get("/api/plugins/proof-finder/status?include_environment=false").json()["active_work"] is False
+
+    v = store.create_verification(
+        project_id="status-cache-demo",
+        mode="plain",
+        challenge_sha256="a" * 64,
+        solution_sha256="b" * 64,
+        log_path="/tmp/status-cache-demo.log",
+    )
+    body_v = client.get("/api/plugins/proof-finder/status?include_environment=false").json()
+    assert body_v["running_verifications"] == 1
+    assert body_v["active_work"] is True
+    store.finish_verification(
+        verification_id=v["id"],
+        status="accepted",
+        exit_code=0,
+        kernels=["lean-default"],
+        output_tail="Your solution is okay!",
+    )
+    assert client.get("/api/plugins/proof-finder/status?include_environment=false").json()["active_work"] is False
+    # None of those summary polls ever called probe_environment().
+    assert probe_calls["n"] == 4
