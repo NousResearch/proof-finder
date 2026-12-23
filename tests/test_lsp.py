@@ -390,3 +390,68 @@ def test_doc_version_strictly_monotonic_across_close_reopen_cycles(pf_pkg):
         "textDocument/didClose",
         "textDocument/didOpen",
     ]
+
+
+def test_wait_for_diagnostics_jsonrpc_error_raises_and_does_not_cache(pf_pkg):
+    import pytest
+
+    lsp = importlib.import_module(f"{pf_pkg}.lean_lsp")
+    sess = _make_mock_session(lsp)
+    sess._send = lambda payload: None
+    sess._request = lambda method, params, timeout=30.0: {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {"code": -32603, "message": "file worker crashed"},
+    }
+
+    with pytest.raises(RuntimeError, match="waitForDiagnostics error \\(code -32603\\).*file worker crashed"):
+        sess.check_code("src/Main.lean", "theorem t : True := by trivial")
+
+    uri = sess._uri_for("src/Main.lean")
+    assert sess._docs[uri].completed_version == 0
+
+
+def test_initialize_failure_closes_spawned_process(pf_pkg, monkeypatch):
+    import pytest
+
+    lsp = importlib.import_module(f"{pf_pkg}.lean_lsp")
+    terminated = []
+
+    class _FakeProc:
+        stdin = None
+        stdout = None
+        stderr = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            terminated.append("terminate")
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            terminated.append("kill")
+
+    class _FakeRunner:
+        config = types.SimpleNamespace(max_open_docs=4)
+
+        def spawn_bash(self, script, cwd=None):
+            return _FakeProc()
+
+    monkeypatch.setattr(lsp.threading.Thread, "start", lambda self: None)
+    monkeypatch.setattr(
+        lsp.LeanLspSession,
+        "_request",
+        lambda self, method, params, timeout=30.0: {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32002, "message": "init rejected"},
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="initialize error"):
+        lsp.LeanLspSession("/tmp/ws", _FakeRunner())
+
+    assert terminated == ["terminate"]
