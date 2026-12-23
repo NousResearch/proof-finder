@@ -33,6 +33,7 @@ VALID_CAMPAIGN_STATUSES = frozenset({"running", "paused", "exhausted", "verified
 VALID_ROUND_STATUSES = frozenset({"queued", "running", "completed", "blocked", "cancelled", "error"})
 VALID_CAMPAIGN_PHASES = frozenset({"research", "formalize", "direct"})
 VALID_MANUSCRIPT_STATUSES = frozenset({"drafting", "under_review", "needs_revision", "approved", "refuted", "superseded"})
+WRITABLE_MANUSCRIPT_STATUSES = frozenset({"drafting", "under_review", "superseded"})
 MAX_ACTIVE_DRAFT_MANUSCRIPTS = 2
 VALID_PAPER_STATUSES = frozenset({"authoring", "refereeing", "revising", "approved", "needs_review", "paused", "error"})
 
@@ -832,8 +833,8 @@ def record_attempt(
             SET attempts_count = attempts_count + 1,
                 status = ?,
                 assigned_worker = CASE WHEN ? != '' THEN ? ELSE assigned_worker END,
-                last_error = ?,
-                code = COALESCE(?, code),
+                last_error = CASE WHEN status IN ('proved', 'verified', 'disproved') THEN last_error ELSE ? END,
+                code = CASE WHEN status IN ('proved', 'verified', 'disproved') THEN code ELSE COALESCE(?, code) END,
                 updated_at = ?
             WHERE id = ?
             """,
@@ -1480,6 +1481,31 @@ def get_manuscript(manuscript_id: int, *, db_path: Optional[Path] = None) -> Opt
         return _row_to_manuscript(row) if row else None
 
 
+def _ensure_active_draft_capacity(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    exclude_manuscript_id: Optional[int] = None,
+) -> None:
+    if exclude_manuscript_id is None:
+        active_drafts = conn.execute(
+            "SELECT id, title FROM manuscripts WHERE project_id = ? AND status = 'drafting' ORDER BY id ASC",
+            (project_id,),
+        ).fetchall()
+    else:
+        active_drafts = conn.execute(
+            "SELECT id, title FROM manuscripts WHERE project_id = ? AND status = 'drafting' AND id != ? ORDER BY id ASC",
+            (project_id, int(exclude_manuscript_id)),
+        ).fetchall()
+    if len(active_drafts) >= MAX_ACTIVE_DRAFT_MANUSCRIPTS:
+        ids_txt = ", ".join(f"#{r['id']} ({r['title'][:40]})" for r in active_drafts)
+        raise ValueError(
+            f"Active drafting manuscript cap ({MAX_ACTIVE_DRAFT_MANUSCRIPTS}) reached for {project_id!r}: "
+            f"[{ids_txt}]. Revise an existing manuscript via manuscript_id=..., retire a stalled draft via "
+            f"supersede_manuscript_id=<id> (or status='superseded'), or submit a complete proof with status='under_review'."
+        )
+
+
 def create_or_update_manuscript(
     *,
     project_id: str,
@@ -1494,8 +1520,11 @@ def create_or_update_manuscript(
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     clean_status = (status or "under_review").strip().lower()
-    if clean_status not in VALID_MANUSCRIPT_STATUSES:
-        raise ValueError(f"Invalid manuscript status: {status!r}")
+    if clean_status not in WRITABLE_MANUSCRIPT_STATUSES:
+        raise ValueError(
+            f"Invalid author manuscript status: {status!r}; expected one of {sorted(WRITABLE_MANUSCRIPT_STATUSES)} "
+            f"(use review_manuscript for referee verdicts)."
+        )
     clean_title = (title or "").strip()
     if not clean_title:
         raise ValueError("Manuscript title is required.")
@@ -1525,6 +1554,8 @@ def create_or_update_manuscript(
             ).fetchone()
             if not row:
                 raise KeyError(f"Manuscript {manuscript_id} not found in project {project_id!r}.")
+            if clean_status == "drafting" and row["status"] != "drafting":
+                _ensure_active_draft_capacity(conn, project_id, exclude_manuscript_id=int(manuscript_id))
             next_ver = int(row["version"]) + 1
             conn.execute(
                 """
@@ -1549,17 +1580,7 @@ def create_or_update_manuscript(
             return _row_to_manuscript(out)
 
         if clean_status == "drafting":
-            active_drafts = conn.execute(
-                "SELECT id, title FROM manuscripts WHERE project_id = ? AND status = 'drafting' ORDER BY id ASC",
-                (project_id,),
-            ).fetchall()
-            if len(active_drafts) >= MAX_ACTIVE_DRAFT_MANUSCRIPTS:
-                ids_txt = ", ".join(f"#{r['id']} ({r['title'][:40]})" for r in active_drafts)
-                raise ValueError(
-                    f"Active drafting manuscript cap ({MAX_ACTIVE_DRAFT_MANUSCRIPTS}) reached for {project_id!r}: "
-                    f"[{ids_txt}]. Revise an existing manuscript via manuscript_id=..., retire a stalled draft via "
-                    f"supersede_manuscript_id=<id> (or status='superseded'), or submit a complete proof with status='under_review'."
-                )
+            _ensure_active_draft_capacity(conn, project_id)
 
         cur = conn.execute(
             """
@@ -1691,12 +1712,17 @@ def bulk_register_blueprint(
             out_row = conn.execute("SELECT * FROM lemmas WHERE id = ?", (lid,)).fetchone()
             created.append(_row_to_lemma(out_row))
 
-        # Pass 2: wire parent -> child edges (explicit parents or depends_on; default top-level parent = root).
+        # Pass 2a: wire all explicit parent -> child and depends_on edges before attaching orphans.
+        registered_ids: list[str] = []
+        seen_registered: set[str] = set()
         for mod in modules:
             name = str(mod.get("name") or "").strip()
             if not name or name not in name_to_id:
                 continue
             child_id = name_to_id[name]
+            if child_id not in seen_registered:
+                seen_registered.add(child_id)
+                registered_ids.append(child_id)
             parent_refs = mod.get("parents") or []
             if isinstance(parent_refs, str):
                 parent_refs = [parent_refs]
@@ -1716,15 +1742,28 @@ def bulk_register_blueprint(
                     )
                     edges_added += cur.rowcount
 
-            if not parent_refs and root_id and child_id != root_id:
-                # Attach orphan top-level nodes directly under root if nobody else depends on them yet.
-                parent_refs = [root_id]
             for pref in parent_refs:
                 pid = name_to_id.get(str(pref).strip())
                 if pid and pid != child_id and not _would_create_cycle(conn, pid, child_id):
                     cur = conn.execute(
                         "INSERT OR IGNORE INTO lemma_deps (parent_lemma_id, child_lemma_id) VALUES (?, ?)",
                         (pid, child_id),
+                    )
+                    edges_added += cur.rowcount
+
+        # Pass 2b: attach orphan top-level nodes directly under root only if nothing depends on them.
+        if root_id:
+            for child_id in registered_ids:
+                if child_id == root_id:
+                    continue
+                has_parent = conn.execute(
+                    "SELECT 1 FROM lemma_deps WHERE child_lemma_id = ? LIMIT 1",
+                    (child_id,),
+                ).fetchone()
+                if not has_parent and not _would_create_cycle(conn, root_id, child_id):
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO lemma_deps (parent_lemma_id, child_lemma_id) VALUES (?, ?)",
+                        (root_id, child_id),
                     )
                     edges_added += cur.rowcount
 
