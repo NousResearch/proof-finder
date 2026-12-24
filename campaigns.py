@@ -29,7 +29,7 @@ from . import store
 logger = logging.getLogger(__name__)
 
 KANBAN_BOARD = "proof-finder"
-_RECONCILE_LOCK = threading.Lock()
+_RECONCILE_LOCK = threading.RLock()
 
 
 def _kanban_modules():
@@ -128,9 +128,12 @@ def compute_frontier_stall_streak(rounds: list[dict[str, Any]]) -> int:
     """Count consecutive trailing finished rounds where the open frontier did not close or narrow."""
     done = [r for r in (rounds or []) if r.get("status") in ("completed", "blocked")]
     streak = 0
+    next_fb = ""
     for r in reversed(done):
         fb = (r.get("frontier_before") or "").strip()
         fa = (r.get("frontier_after") or "").strip()
+        if next_fb and fa and fa != next_fb:
+            break
         if fb and fa:
             stalled = fb == fa
         else:
@@ -138,6 +141,8 @@ def compute_frontier_stall_streak(rounds: list[dict[str, Any]]) -> int:
             stalled = (int(r.get("lemmas_closed_after") or 0) - int(r.get("lemmas_closed_before") or 0)) <= 0
         if stalled:
             streak += 1
+            if fb:
+                next_fb = fb
         else:
             break
     return streak
@@ -823,18 +828,51 @@ _SESSION_RE = re.compile(r"(?m)^Session:\s*(\S+)\s*$")
 _TASK_SESSION_CACHE: dict[str, str] = {}
 
 
+def _read_worker_log_head(task_id: str, *, max_bytes: int = 8192, board: str = KANBAN_BOARD) -> str:
+    if not task_id:
+        return ""
+    try:
+        kanban_db, _, _, _ = _kanban_modules()
+    except Exception:
+        return ""
+    limit = max(1, int(max_bytes))
+    path_fn = getattr(kanban_db, "worker_log_path", None)
+    if callable(path_fn):
+        try:
+            log_path = path_fn(task_id, board=board)
+            if log_path is not None:
+                p = Path(log_path)
+                if p.is_file():
+                    with p.open("rb") as f:
+                        return f.read(limit).decode("utf-8-sig", errors="replace")
+        except Exception:
+            pass
+    try:
+        return kanban_db.read_worker_log(task_id, tail_bytes=None, board=board) or ""
+    except TypeError:
+        try:
+            return kanban_db.read_worker_log(task_id, tail_bytes=limit, board=board) or ""
+        except Exception:
+            return ""
+    except Exception:
+        return ""
+
+
 def _resolve_task_session_id(task_id: str, board: str = KANBAN_BOARD) -> str:
     if not task_id:
         return ""
     cached = _TASK_SESSION_CACHE.get(task_id)
     if cached:
         return cached
-    try:
-        kanban_db, _, _, _ = _kanban_modules()
-        log_head = kanban_db.read_worker_log(task_id, tail_bytes=4096, board=board) or ""
-    except Exception:
-        log_head = ""
+    log_head = _read_worker_log_head(task_id, max_bytes=8192, board=board)
     sid = _parse_session_id_from_log(log_head)
+    if not sid:
+        try:
+            kanban_db, _, _, _ = _kanban_modules()
+            log_tail = kanban_db.read_worker_log(task_id, tail_bytes=4096, board=board) or ""
+        except Exception:
+            log_tail = ""
+        sid = _parse_session_id_from_log(log_tail)
     if sid:
         _TASK_SESSION_CACHE[task_id] = sid
     return sid
@@ -1511,7 +1549,13 @@ def read_live_activity(
         con.close()
 
 
-def read_live_campaign_log(project_id: str, *, tail_bytes: int = 16384, db_path: Optional[Path] = None) -> dict[str, Any]:
+def read_live_campaign_log(
+    project_id: str,
+    *,
+    tail_bytes: int = 16384,
+    db_path: Optional[Path] = None,
+    state_db_path: Optional[Path] = None,
+) -> dict[str, Any]:
     """Return live Kanban worker stdout/stderr log tail + structured per-worker activity telemetry."""
     camp = store.get_latest_campaign(project_id, db_path=db_path)
     if not camp or not camp.get("rounds"):
@@ -1526,7 +1570,19 @@ def read_live_campaign_log(project_id: str, *, tail_bytes: int = 16384, db_path:
         content = kanban_db.read_worker_log(task_id, tail_bytes=tail_bytes, board=board) or ""
     except Exception:
         content = ""
-    activity = read_live_activity(project_id, log_text=content, db_path=db_path)
+    session_id = _resolve_task_session_id(task_id, board=board) if task_id else ""
+    round_is_finished = (
+        camp.get("status") != "running"
+        or latest.get("status") not in ("queued", "running")
+    )
+    activity = read_live_activity(
+        project_id,
+        session_id=session_id,
+        log_text=content,
+        round_finished=round_is_finished,
+        db_path=db_path,
+        state_db_path=state_db_path,
+    )
     return {
         "has_campaign": True,
         "campaign_id": camp["id"],
@@ -1708,12 +1764,14 @@ def reconcile_campaign(
                     log_head = kanban_db.read_worker_log(latest_tid, tail_bytes=2048, board=board) or ""
                 except Exception:
                     log_head = ""
+            session_id = _resolve_task_session_id(latest_tid, board=board) if latest_tid else ""
             round_is_finished = (
                 refreshed.get("status") != "running"
                 or bool(r_list and r_list[-1].get("status") not in ("queued", "running"))
             )
             refreshed["activity"] = read_live_activity(
                 project_id,
+                session_id=session_id,
                 log_text=log_head,
                 round_finished=round_is_finished,
                 max_events=25,
@@ -1745,61 +1803,63 @@ def start_campaign(
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Start a fresh multi-round autonomous Kanban campaign for ``project_id``."""
-    pause_campaign(project_id, db_path=db_path, quiet=True)
-    camp = store.create_campaign(
-        project_id=project_id,
-        board=KANBAN_BOARD,
-        assignee=_active_profile_name(),
-        model_override=model_override,
-        provider_override=provider_override,
-        reasoning_effort=reasoning_effort,
-        phase=phase,
-        referee_model=referee_model,
-        referee_provider=referee_provider,
-        referee_effort=referee_effort,
-        blind=blind,
-        falsification_track=falsification_track,
-        max_rounds=max_rounds,
-        workers_per_round=workers_per_round,
-        max_cost_usd=max_cost_usd,
-        plateau_rounds=plateau_rounds,
-        initial_hint=hint,
-        db_path=db_path,
-    )
-    try:
-        dispatch_round(camp["id"], 1, db_path=db_path, nudge=True)
-    except Exception as exc:
-        store.update_campaign(camp["id"], status="error", last_error=str(exc), finished=True, db_path=db_path)
-        raise
-    emit_event("campaign.started", {"project_id": project_id, "campaign_id": camp["id"]})
-    return reconcile_campaign(project_id, auto_advance=False, db_path=db_path) or camp
+    with _RECONCILE_LOCK:
+        pause_campaign(project_id, db_path=db_path, quiet=True)
+        camp = store.create_campaign(
+            project_id=project_id,
+            board=KANBAN_BOARD,
+            assignee=_active_profile_name(),
+            model_override=model_override,
+            provider_override=provider_override,
+            reasoning_effort=reasoning_effort,
+            phase=phase,
+            referee_model=referee_model,
+            referee_provider=referee_provider,
+            referee_effort=referee_effort,
+            blind=blind,
+            falsification_track=falsification_track,
+            max_rounds=max_rounds,
+            workers_per_round=workers_per_round,
+            max_cost_usd=max_cost_usd,
+            plateau_rounds=plateau_rounds,
+            initial_hint=hint,
+            db_path=db_path,
+        )
+        try:
+            dispatch_round(camp["id"], 1, db_path=db_path, nudge=True)
+        except Exception as exc:
+            store.update_campaign(camp["id"], status="error", last_error=str(exc), finished=True, db_path=db_path)
+            raise
+        emit_event("campaign.started", {"project_id": project_id, "campaign_id": camp["id"]})
+        return reconcile_campaign(project_id, auto_advance=False, db_path=db_path) or camp
 
 
 def pause_campaign(project_id: str, *, db_path: Optional[Path] = None, quiet: bool = False) -> Optional[dict[str, Any]]:
     """Pause the project's active campaign and terminate/archive any in-flight Kanban round task."""
-    camp = store.get_latest_campaign(project_id, db_path=db_path)
-    if not camp:
-        return None
-    board = camp.get("board") or KANBAN_BOARD
-    rounds = camp.get("rounds") or []
-    if camp["status"] == "running":
-        store.update_campaign(camp["id"], status="paused", db_path=db_path)
-    for r in rounds:
-        if r["status"] in ("queued", "running") and r.get("kanban_task_id"):
-            try:
-                kanban_db, _, kanban_db_connect, _ = _kanban_modules()
-                conn = kanban_db_connect.connect(board=board)
+    with _RECONCILE_LOCK:
+        camp = store.get_latest_campaign(project_id, db_path=db_path)
+        if not camp:
+            return None
+        board = camp.get("board") or KANBAN_BOARD
+        rounds = camp.get("rounds") or []
+        if camp["status"] == "running":
+            store.update_campaign(camp["id"], status="paused", db_path=db_path)
+        for r in rounds:
+            if r["status"] in ("queued", "running") and r.get("kanban_task_id"):
                 try:
-                    kanban_db.reclaim_task(conn, r["kanban_task_id"], reason="Paused from Proof Finder")
-                    kanban_db.archive_task(conn, r["kanban_task_id"])
-                finally:
-                    conn.close()
-            except Exception as exc:
-                logger.debug("pause_campaign cleanup for %s: %s", r["kanban_task_id"], exc)
-            store.update_campaign_round(r["id"], status="cancelled", finished=True, db_path=db_path)
-    if not quiet:
-        emit_event("campaign.paused", {"project_id": project_id, "campaign_id": camp["id"]})
-    return store.get_latest_campaign(project_id, db_path=db_path)
+                    kanban_db, _, kanban_db_connect, _ = _kanban_modules()
+                    conn = kanban_db_connect.connect(board=board)
+                    try:
+                        kanban_db.reclaim_task(conn, r["kanban_task_id"], reason="Paused from Proof Finder")
+                        kanban_db.archive_task(conn, r["kanban_task_id"])
+                    finally:
+                        conn.close()
+                except Exception as exc:
+                    logger.debug("pause_campaign cleanup for %s: %s", r["kanban_task_id"], exc)
+                store.update_campaign_round(r["id"], status="cancelled", finished=True, db_path=db_path)
+        if not quiet:
+            emit_event("campaign.paused", {"project_id": project_id, "campaign_id": camp["id"]})
+        return store.get_latest_campaign(project_id, db_path=db_path)
 
 
 def continue_campaign(
@@ -1820,52 +1880,72 @@ def continue_campaign(
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Resume a paused/exhausted campaign (or start one if none exists) and dispatch the next round."""
-    camp = store.get_latest_campaign(project_id, db_path=db_path)
-    if not camp:
-        return start_campaign(
-            project_id,
-            max_rounds=max(1, add_rounds),
-            workers_per_round=workers_per_round or 3,
-            max_cost_usd=max_cost_usd or 0.0,
-            plateau_rounds=plateau_rounds if plateau_rounds is not None else 2,
-            phase=phase or "direct",
-            referee_model=referee_model or "",
-            referee_provider=referee_provider or "",
-            referee_effort=referee_effort or "",
-            model_override=model_override or "",
-            provider_override=provider_override or "",
-            reasoning_effort=reasoning_effort or "",
-            hint=hint,
+    with _RECONCILE_LOCK:
+        camp = store.get_latest_campaign(project_id, db_path=db_path)
+        if not camp:
+            return start_campaign(
+                project_id,
+                max_rounds=max(1, add_rounds),
+                workers_per_round=workers_per_round or 3,
+                max_cost_usd=max_cost_usd or 0.0,
+                plateau_rounds=plateau_rounds if plateau_rounds is not None else 2,
+                phase=phase or "direct",
+                referee_model=referee_model or "",
+                referee_provider=referee_provider or "",
+                referee_effort=referee_effort or "",
+                model_override=model_override or "",
+                provider_override=provider_override or "",
+                reasoning_effort=reasoning_effort or "",
+                hint=hint,
+                db_path=db_path,
+            )
+        proj = store.get_project(project_id, db_path=db_path)
+        if camp["status"] in ("verified", "disproved") or (
+            proj and proj.get("status") in ("verified", "disproved")
+        ):
+            return reconcile_campaign(project_id, auto_advance=False, db_path=db_path) or camp
+        if camp["status"] == "running":
+            if hint.strip():
+                add_campaign_hint(project_id, hint, db_path=db_path)
+            return reconcile_campaign(project_id, auto_advance=True, db_path=db_path) or camp
+
+        prev_status = camp["status"]
+        prev_max_rounds = camp["max_rounds"]
+        prev_finished = camp.get("finished_at") is not None
+        next_round = camp["current_round"] + 1
+        next_max = max(camp["max_rounds"], next_round + max(0, int(add_rounds) - 1))
+        store.update_campaign(
+            camp["id"],
+            status="running",
+            max_rounds=next_max,
+            workers_per_round=workers_per_round,
+            max_cost_usd=max_cost_usd,
+            plateau_rounds=plateau_rounds,
+            phase=phase,
+            referee_model=referee_model,
+            referee_provider=referee_provider,
+            referee_effort=referee_effort,
+            model_override=model_override,
+            provider_override=provider_override,
+            reasoning_effort=reasoning_effort,
+            add_hint=hint,
+            last_error="",
             db_path=db_path,
         )
-    if camp["status"] == "running":
-        if hint.strip():
-            add_campaign_hint(project_id, hint, db_path=db_path)
-        return reconcile_campaign(project_id, auto_advance=True, db_path=db_path) or camp
-
-    next_round = camp["current_round"] + 1
-    next_max = max(camp["max_rounds"], next_round + max(0, int(add_rounds) - 1))
-    store.update_campaign(
-        camp["id"],
-        status="running",
-        max_rounds=next_max,
-        workers_per_round=workers_per_round,
-        max_cost_usd=max_cost_usd,
-        plateau_rounds=plateau_rounds,
-        phase=phase,
-        referee_model=referee_model,
-        referee_provider=referee_provider,
-        referee_effort=referee_effort,
-        model_override=model_override,
-        provider_override=provider_override,
-        reasoning_effort=reasoning_effort,
-        add_hint=hint,
-        last_error="",
-        db_path=db_path,
-    )
-    dispatch_round(camp["id"], next_round, db_path=db_path, nudge=True)
-    emit_event("campaign.started", {"project_id": project_id, "campaign_id": camp["id"]})
-    return reconcile_campaign(project_id, auto_advance=False, db_path=db_path) or camp
+        try:
+            dispatch_round(camp["id"], next_round, db_path=db_path, nudge=True)
+        except Exception as exc:
+            store.update_campaign(
+                camp["id"],
+                status=prev_status,
+                max_rounds=prev_max_rounds,
+                last_error=f"Failed to dispatch round {next_round}: {exc}",
+                finished=prev_finished,
+                db_path=db_path,
+            )
+            raise
+        emit_event("campaign.started", {"project_id": project_id, "campaign_id": camp["id"]})
+        return reconcile_campaign(project_id, auto_advance=False, db_path=db_path) or camp
 
 
 def add_campaign_hint(project_id: str, hint: str, *, db_path: Optional[Path] = None) -> dict[str, Any]:
