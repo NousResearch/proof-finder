@@ -37,6 +37,11 @@ Overview of the four-phase discovery pipeline, verification gates, and isolation
 - **Detached multi-kernel comparator:** `proof_verify` launches `lake comparator` (plain:
   `nanoda` + default Lean kernel; `--paranoid`: adds `leanchecker-paranoid`, `lean4lean`,
   `con-leche`, `con-ron`) as a detached process with PID/exit sentinels and duplicate-run guards.
+- **Operator-only extra dependencies (`extra_requires`):** Lake dependencies execute build code
+  during `lake update`/`lake build`, so `extra_requires` is strictly operator-configured via
+  `plugins.entries.proof-finder.settings.extra_requires` / `PROOF_FINDER_EXTRA_REQUIRES` (not
+  exposed on LLM tools). Every entry enforces strict identifier, absolute non-traversal path, and
+  `https://`-only git URL validation, and refuses to shadow any seeded Mathlib package.
 
 ## Sandboxing and blind mode
 
