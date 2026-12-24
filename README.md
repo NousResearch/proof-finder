@@ -14,7 +14,7 @@ Lean 4 proofs, six-kernel verification receipts, and companion papers produced w
 | Platform | Execution mode | Notes |
 | --- | --- | --- |
 | Linux | `local` | Native Lean 4, `bwrap` sandboxing, and `lake comparator` |
-| macOS | `local` | Native Lean 4; `math_python` falls back to isolated temp subprocess when `bwrap` is absent |
+| macOS | `local` | Native Lean 4; `math_python` needs bubblewrap (Linux-only), so enable `sandbox_allow_unsandboxed` in the plugin settings to run it in a plain subprocess |
 | Windows | `wsl` | Bridges Lean 4, `lake`, `bwrap`, and `math_python` through WSL (`wsl_distro`, default `Ubuntu`) |
 
 ## Requirements
