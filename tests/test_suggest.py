@@ -25,6 +25,14 @@ def test_parse_try_these_list(pf_pkg):
     assert lsp._parse_try_this_suggestions(msg) == ["exact Nat.add_comm a b", "exact add_comm a b"]
 
 
+def test_parse_strips_mathlib_kind_tag_and_indent(pf_pkg):
+    """Real Mathlib (4.35) emits ``Try this:\\n  [apply] exact ...``; the suggestion returned must be the
+    clean, directly-usable tactic with the ``[apply]`` kind tag and indentation stripped off."""
+    lsp = _lsp(pf_pkg)
+    msg = "Try this:\n  [apply] exact Nat.add_comm a b"
+    assert lsp._parse_try_this_suggestions(msg) == ["exact Nat.add_comm a b"]
+
+
 def test_parse_ignores_non_suggestion_messages(pf_pkg):
     lsp = _lsp(pf_pkg)
     assert lsp._parse_try_this_suggestions("unsolved goals\n⊢ a + b = b + a") == []
@@ -60,7 +68,8 @@ def test_suggest_tactics_harvests_exact_and_preserves_indentation(pf_pkg):
         for i, att in enumerate(attempts):
             diags = []
             if att.strip() == "exact?":
-                diags = [{"severity": 3, "message": "Try this: exact Nat.add_comm a b"}]
+                # Real Mathlib 4.35 wire format: header, newline, indent, [kind] tag, then the tactic.
+                diags = [{"severity": 3, "message": "Try this:\n  [apply] exact Nat.add_comm a b"}]
             results.append({"index": i, "preview": att.strip(), "diagnostics": diags,
                             "error_count": 0, "timed_out": False})
         return {"results": results, "elapsed_ms": 5}

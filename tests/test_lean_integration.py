@@ -288,4 +288,6 @@ def test_lean_suggest_finds_closing_lemma_by_goal(pf_db, pf_pkg):
     assert "exact?" in by_tactic
     suggestions = by_tactic["exact?"]
     assert suggestions, f"exact? returned no suggestion: {res}"
+    # Clean, directly-usable tactics (Mathlib's `[apply]` kind tag stripped), naming the commutativity lemma.
+    assert all(s.startswith(("exact ", "apply ", "refine ", "rw ")) for s in suggestions), suggestions
     assert any("comm" in s.lower() for s in suggestions), suggestions

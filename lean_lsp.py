@@ -27,6 +27,9 @@ _STALE_IMPORTS_BANNER = "Imports are out of date"
 # (one suggestion) or "Try these:" (a bulleted list); see Lean.Meta.Tactic.TryThis.
 _TRY_THIS_RE = re.compile(r"^\s*try\s+th(?:is|ese)\s*:\s*", re.IGNORECASE)
 _SUGGESTION_BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s*")
+# Mathlib tags each suggestion with its kind, e.g. ``[apply] exact Nat.add_comm a b``; strip it so the
+# returned suggestion is the clean, directly-usable tactic.
+_SUGGESTION_KIND_TAG_RE = re.compile(r"^\[[^\]]+\]\s+")
 _SEVERITY_NAMES = {1: "error", 2: "warning", 3: "info", 4: "hint"}
 _DEFAULT_MAX_OPEN_DOCS = 4
 _MAX_DIAG_MESSAGE_CHARS = 600
@@ -77,6 +80,7 @@ def _parse_try_this_suggestions(message: str) -> list[str]:
     out: list[str] = []
     for raw in message[m.end() :].split("\n"):
         item = _SUGGESTION_BULLET_RE.sub("", raw.strip()).strip()
+        item = _SUGGESTION_KIND_TAG_RE.sub("", item).strip()
         if item:
             out.append(item)
     return out
