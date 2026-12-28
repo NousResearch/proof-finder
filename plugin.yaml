@@ -24,6 +24,7 @@ provides_tools:
   - lean_goal
   - lean_attempts
   - lean_search
+  - lean_suggest
   - math_python
   - proof_write_manuscript
   - proof_review_manuscript

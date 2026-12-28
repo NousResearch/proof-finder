@@ -508,6 +508,31 @@ def _handle_lean_search(args: dict[str, Any], **kwargs: Any) -> str:
         return _err(str(exc))
 
 
+def _handle_lean_suggest(args: dict[str, Any], **kwargs: Any) -> str:
+    try:
+        runner = LeanRunner(load_runner_config())
+        ws, rel_path, is_scratch = _resolve_workspace_and_path(args, runner=runner, allow_scratch=True, kwargs=kwargs)
+        code = args.get("code")
+        if is_scratch and code is None:
+            return _err("`code` is required when calling lean_suggest without project_id (scratch mode).")
+        tactics = args.get("tactics")
+        if tactics is not None and (not isinstance(tactics, list) or not all(isinstance(t, str) for t in tactics)):
+            return _err('`tactics` must be a list of Lean search tactic strings (e.g. ["exact?", "apply?"]).')
+        timeout = float(args.get("timeout_seconds") or runner.config.default_timeout_seconds)
+        sess = get_lsp_pool().get(ws, runner=runner)
+        result = sess.suggest_tactics(
+            rel_path,
+            int(args["line"]),
+            tactics=tactics,
+            text=str(code) if code is not None else None,
+            timeout=timeout,
+        )
+        result["scratch"] = is_scratch
+        return _ok(result)
+    except Exception as exc:
+        return _err(str(exc))
+
+
 def _handle_record_attempt(args: dict[str, Any], **kwargs: Any) -> str:
     try:
         attempt = store.record_attempt(
@@ -906,6 +931,37 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
             },
         },
         _handle_lean_search,
+    ),
+    (
+        "lean_suggest",
+        {
+            "name": "lean_suggest",
+            "description": (
+                "Goal-directed Mathlib lemma search: run Lean's search tactics (exact?/apply?/rw?) at the "
+                "tactic on a 1-indexed line in the warm LSP and return the lemma suggestions each reports "
+                "('Try this:' / 'Try these:'), already parsed. Unlike lean_search (name/token matching) this "
+                "searches by the current goal's type -- the fastest way to find the lemma that closes a goal. "
+                "Point `line` at the tactic to probe (e.g. the `sorry` line). Omit project_id (and pass code) "
+                "for scratch mode. Runs in memory; the file on disk is never modified."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string", "description": "Optional project slug (omit for scratch mode)."},
+                    "rel_path": {"type": "string", "description": "Path under src/ (default src/Main.lean, or src/Scratch.lean in scratch mode)."},
+                    "line": {"type": "integer", "description": "1-indexed line of the tactic to replace with the search tactic (e.g. the `sorry` line)."},
+                    "tactics": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": 'Search tactics to probe (default ["exact?", "apply?"]; up to 10, e.g. add "rw?").',
+                    },
+                    "code": {"type": "string", "description": "Base Lean source (required in scratch mode; uses the open doc or disk file if omitted in project mode)."},
+                    "timeout_seconds": {"type": "number", "description": "Optional overall timeout override."},
+                },
+                "required": ["line"],
+            },
+        },
+        _handle_lean_suggest,
     ),
     (
         "proof_record_attempt",

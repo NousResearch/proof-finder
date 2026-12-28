@@ -30,7 +30,7 @@ When a user starts from plain English (e.g. via **Draft in chat** on `/proofs`) 
 ## Worker Loop (Single Lemma)
 
 1. **Read state first.** Call `proof_status(project_id=...)`. Read the target lemma's statement, existing code, and every prior attempt's `strategy` and `lesson`. To inspect one lemma's full source or any module file (`Challenge.lean`, `src/Main.lean`, `src/Lemmas/Foo.lean`), call `proof_status(project_id=..., lemma='<name>')` or `proof_status(project_id=..., file='src/Lemmas/Foo.lean')` — never read raw host/WSL paths with `read_file`.
-2. **Find Mathlib lemmas before guessing names.** Call `lean_search(project_id=..., query=...)` to get exact declaration signatures and targeted `import Mathlib....` lines. Targeted imports elaborate much faster than `import Mathlib`.
+2. **Find Mathlib lemmas before guessing names.** Call `lean_search(project_id=..., query=...)` to get exact declaration signatures and targeted `import Mathlib....` lines (query terms are order-independent — all must appear). Targeted imports elaborate much faster than `import Mathlib`. When you have an open goal but don't know the lemma name, call `lean_suggest(project_id=..., line=<tactic line>)` to let Lean's `exact?`/`apply?` search Mathlib by the goal's type and return the lemmas that close it.
 3. **Iterate in the warm LSP.**
    - Call `lean_check(project_id=..., rel_path=..., code=...)` to elaborate your draft in ~0.2-2s with Mathlib already loaded.
    - Call `lean_goal(project_id=..., rel_path=..., line=..., col=..., include_hover=true, include_code_actions=true)` at any `sorry` or failing tactic line (or pass `end_line=...` to trace goals across a whole tactic block in one call).

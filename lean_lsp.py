@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 
 _SORRY_DIAG_RE = re.compile(r"declaration uses [`']sorry[`']|\bsorryAx\b", re.IGNORECASE)
 _STALE_IMPORTS_BANNER = "Imports are out of date"
+# Lean's search tactics (exact?/apply?/rw?) report hits via a logInfo diagnostic headed "Try this:"
+# (one suggestion) or "Try these:" (a bulleted list); see Lean.Meta.Tactic.TryThis.
+_TRY_THIS_RE = re.compile(r"^\s*try\s+th(?:is|ese)\s*:\s*", re.IGNORECASE)
+_SUGGESTION_BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s*")
 _SEVERITY_NAMES = {1: "error", 2: "warning", 3: "info", 4: "hint"}
 _DEFAULT_MAX_OPEN_DOCS = 4
 _MAX_DIAG_MESSAGE_CHARS = 600
@@ -62,6 +66,20 @@ def _clean_rel_path(rel_path: str) -> str:
     if not parts or any(p in (".", "..") for p in parts):
         raise ValueError(f"Unsafe relative path: {rel_path!r}")
     return "/".join(parts)
+
+
+def _parse_try_this_suggestions(message: str) -> list[str]:
+    """Extract the suggested tactic(s) from a Lean ``Try this:`` / ``Try these:`` info diagnostic
+    (emitted by ``exact?`` / ``apply?`` / ``rw?``). Any other diagnostic yields ``[]``."""
+    m = _TRY_THIS_RE.match(message or "")
+    if not m:
+        return []
+    out: list[str] = []
+    for raw in message[m.end() :].split("\n"):
+        item = _SUGGESTION_BULLET_RE.sub("", raw.strip()).strip()
+        if item:
+            out.append(item)
+    return out
 
 
 def _codepoint_col_to_utf16(line_text: str, col_1based: int) -> int:
@@ -1027,6 +1045,69 @@ class LeanLspSession:
             out["budget_exhausted"] = True
         if restore_failed:
             out["restore_failed"] = True
+        return out
+
+    def suggest_tactics(
+        self,
+        rel_path: str,
+        line: int,
+        *,
+        tactics: Optional[list[str]] = None,
+        text: Optional[str] = None,
+        timeout: float = 90.0,
+    ) -> dict[str, Any]:
+        """Goal-directed lemma search: run Lean's search tactics (``exact?`` / ``apply?`` / ``rw?``) at
+        the tactic on 1-based ``line`` and return the lemma suggestions each reports via ``Try this:``.
+
+        Reuses the ``try_attempts`` elaboration/restore engine (no disk writes) and preserves the target
+        line's indentation so the enclosing ``by`` block stays well-formed. Returns the parsed suggestions
+        per tactic rather than raw diagnostics the caller would otherwise have to scrape.
+        """
+        search_tactics = [str(t).strip() for t in (tactics or ["exact?", "apply?"]) if str(t).strip()]
+        if not search_tactics:
+            raise ValueError("tactics must be a non-empty list of Lean search tactics.")
+        if len(search_tactics) > 10:
+            raise ValueError("At most 10 search tactics may be probed in a single lean_suggest call.")
+        li = int(line)
+        if li < 1:
+            raise ValueError("line must be >= 1")
+        clean = _clean_rel_path(rel_path)
+        source = text if text is not None else self.runner.read_text(f"{self.workspace_path}/{clean}")
+        src_lines = source.split("\n")
+        if li > len(src_lines):
+            raise ValueError(f"line {li} exceeds document length ({len(src_lines)} lines).")
+        indent = re.match(r"[ \t]*", src_lines[li - 1]).group(0)
+        attempts = [f"{indent}{t}" for t in search_tactics]
+        batch = self.try_attempts(clean, li, li, attempts, text=source, timeout=timeout)
+
+        results: list[dict[str, Any]] = []
+        for cand in batch.get("results") or []:
+            if not isinstance(cand, dict):
+                continue
+            suggestions: list[str] = []
+            seen: set[str] = set()
+            for d in cand.get("diagnostics") or []:
+                msg = d.get("message") if isinstance(d, dict) else None
+                for sugg in _parse_try_this_suggestions(str(msg or "")):
+                    if sugg not in seen:
+                        seen.add(sugg)
+                        suggestions.append(sugg)
+            results.append(
+                {
+                    "tactic": cand.get("preview", ""),
+                    "suggestions": suggestions,
+                    "error_count": int(cand.get("error_count") or 0),
+                    "timed_out": bool(cand.get("timed_out", False)),
+                }
+            )
+        out: dict[str, Any] = {
+            "rel_path": clean,
+            "line": li,
+            "results": results,
+            "elapsed_ms": batch.get("elapsed_ms", 0),
+        }
+        if batch.get("budget_exhausted"):
+            out["budget_exhausted"] = True
         return out
 
     def close(self) -> None:
