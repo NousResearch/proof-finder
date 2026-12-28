@@ -267,3 +267,27 @@ def test_math_python_sandbox_and_math_stack(pf_pkg):
     )
     assert to_res["ok"] is False
     assert to_res["timed_out"] is True
+
+
+def test_lean_suggest_finds_closing_lemma_by_goal(pf_db, pf_pkg):
+    """Goal-directed search: exact? at the `sorry` of `a + b = b + a` reports the commutativity lemma."""
+    import json
+
+    runner_mod = importlib.import_module(f"{pf_pkg}.runner")
+    tools_mod = importlib.import_module(f"{pf_pkg}.pf_tools")
+
+    runner = runner_mod.LeanRunner(runner_mod.load_runner_config())
+    env = runner.probe_environment()
+    if not env.get("ready") or not env.get("template_ready"):
+        pytest.skip(f"Lean/Mathlib base template unavailable: {env}")
+
+    draft = "import Mathlib\n\ntheorem commute_scratch (a b : ℕ) : a + b = b + a := by\n  sorry\n"
+    res = json.loads(tools_mod._handle_lean_suggest({"code": draft, "line": 4, "timeout_seconds": 120}))
+    assert res["scratch"] is True
+    by_tactic = {r["tactic"]: r["suggestions"] for r in res["results"]}
+    assert "exact?" in by_tactic
+    suggestions = by_tactic["exact?"]
+    assert suggestions, f"exact? returned no suggestion: {res}"
+    # Clean, directly-usable tactics (Mathlib's `[apply]` kind tag stripped), naming the commutativity lemma.
+    assert all(s.startswith(("exact ", "apply ", "refine ", "rw ")) for s in suggestions), suggestions
+    assert any("comm" in s.lower() for s in suggestions), suggestions
