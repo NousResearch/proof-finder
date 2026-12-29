@@ -9,7 +9,9 @@ import hashlib
 import os
 import platform
 import shutil
+import signal
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -18,6 +20,66 @@ from typing import Any, Optional
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DEFAULT_LEAN_TOOLCHAIN = "leanprover/lean4:v4.35.0"
+_SANDBOX_EXEC_PROFILE = (
+    "(version 1)\n"
+    "(allow default)\n"
+    "(deny network*)\n"
+    "(deny lsopen)\n"
+    "(deny mach-lookup)\n"
+    "(deny appleevent-send)\n"
+    "(deny job-creation)\n"
+    "(deny file-mount)\n"
+    "(deny file-unmount)\n"
+    "(deny signal)\n"
+    "(allow signal (target same-sandbox))\n"
+    '(deny process-exec (literal "/bin/launchctl"))\n'
+    "(deny file-write*)\n"
+    '(allow file-write* (subpath (param "TMPDIR")))\n'
+    "(deny file-write-flags)\n"
+    '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))\n'
+)
+
+
+def _rmtree_force(path: str) -> None:
+    """Remove a temp directory even if sandboxed code left chmod 000 entries inside."""
+    if not os.path.exists(path):
+        return
+    try:
+        shutil.rmtree(path)
+        return
+    except OSError:
+        pass
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    for root, dirs, files in os.walk(path, topdown=True):
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        kept_dirs: list[str] = []
+        for name in dirs:
+            p = os.path.join(root, name)
+            if os.path.ismount(p):
+                continue
+            kept_dirs.append(name)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, 0o700)
+                except OSError:
+                    pass
+        dirs[:] = kept_dirs
+        for name in files:
+            p = os.path.join(root, name)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
 _MATHLIB_SEED_PACKAGES = frozenset(
     {
         "mathlib",
@@ -145,6 +207,7 @@ class LeanRunner:
         cwd: Optional[str] = None,
         stdin_text: Optional[str] = None,
         timeout: int = 120,
+        kill_process_group: bool = False,
     ) -> tuple[int, str, str]:
         """Run a fixed bash snippet with positional args ($1, $2, ...) and optional cwd."""
         preamble = 'export PATH="$HOME/.elan/bin:$PATH"\n'
@@ -157,14 +220,61 @@ class LeanRunner:
         env = dict(os.environ)
         if self.mode == "wsl":
             env["MSYS_NO_PATHCONV"] = "1"
+        stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+        is_windows = platform.system().lower() == "windows"
+        if kill_process_group and not is_windows:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if stdin_bytes is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                raw_out, raw_err = proc.communicate(input=stdin_bytes, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    raw_out, raw_err = proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    try:
+                        proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raw_out = exc.output or b""
+                    raw_err = exc.stderr or b""
+                raise subprocess.TimeoutExpired(
+                    cmd=cmd,
+                    timeout=timeout,
+                    output=raw_out,
+                    stderr=raw_err,
+                ) from exc
+            out = raw_out.replace(b"\x00", b"").decode("utf-8", errors="replace")
+            err = raw_err.replace(b"\x00", b"").decode("utf-8", errors="replace")
+            return proc.returncode, out, err
+
         proc = subprocess.run(
             cmd,
-            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
+            input=stdin_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
             env=env,
-            creationflags=_NO_WINDOW if platform.system().lower() == "windows" else 0,
+            creationflags=_NO_WINDOW if is_windows else 0,
         )
         out = proc.stdout.replace(b"\x00", b"").decode("utf-8", errors="replace")
         err = proc.stderr.replace(b"\x00", b"").decode("utf-8", errors="replace")
@@ -461,7 +571,7 @@ done
         return {"started": True, "already_running": False, "setup": get_setup_state()}
 
     def probe_environment(self, *, include_paths: bool = False) -> dict[str, Any]:
-        """Inspect runner health: Lean, Lake, comparator, bwrap, nanoda, rg, Mathlib template."""
+        """Inspect runner health: Lean, Lake, comparator, bwrap, sandbox-exec, nanoda, rg, Mathlib template."""
         setup = get_setup_state()
         if self.mode == "wsl" and not shutil.which("wsl.exe"):
             return {
@@ -473,6 +583,7 @@ done
                 "error": "wsl.exe not found on PATH",
             }
         script = r"""
+sb_profile="$1"
 lean_v="$(lean --version 2>/dev/null | head -1 || true)"
 lake_v="$(lake --version 2>/dev/null | head -1 || true)"
 bwrap_p="$(command -v bwrap 2>/dev/null || true)"
@@ -485,14 +596,34 @@ if [ -n "$bwrap_p" ]; then
     bwrap_err="$(printf '%s' "$bwrap_out" | tr '\r\n' '  ' | sed 's/  */ /g; s/^ //; s/ $//' | head -c 240)"
   fi
 fi
+sb_p="$(command -v sandbox-exec 2>/dev/null || true)"
+sb_ok="0"
+sb_err=""
+if [ -n "$sb_p" ]; then
+  tmp_base="${TMPDIR:-/tmp}"
+  tmp_base="${tmp_base%/}"
+  [ -n "$tmp_base" ] && [ -d "$tmp_base" ] && [ -w "$tmp_base" ] || tmp_base="/tmp"
+  if sb_tmp="$(mktemp -d "$tmp_base/pf-sb.XXXXXXXXXX" 2>/dev/null)"; then
+    sb_tmp_real="$(cd "$sb_tmp" && pwd -P)"
+    if sb_out="$(sandbox-exec -D TMPDIR="$sb_tmp_real" -p "$sb_profile" /bin/sh -c : </dev/null 2>&1)"; then
+      sb_ok="1"
+    else
+      sb_err="$(printf '%s' "$sb_out" | tr '\r\n' '  ' | sed 's/  */ /g; s/^ //; s/ $//' | head -c 240)"
+    fi
+    rm -rf "$sb_tmp"
+  else
+    sb_err="mktemp failed for sandbox-exec probe"
+  fi
+fi
 rg_p="$(command -v rg 2>/dev/null || true)"
 tc="$(lean --print-prefix 2>/dev/null || true)"
 nanoda_ok="0"
 [ -n "$tc" ] && [ -x "$tc/bin/nanoda_bin" ] && nanoda_ok="1"
-printf 'lean=%s\nlake=%s\nbwrap=%s\nbwrap_ok=%s\nbwrap_err=%s\nrg=%s\nnanoda=%s\nhome=%s\n' "$lean_v" "$lake_v" "$bwrap_p" "$bwrap_ok" "$bwrap_err" "$rg_p" "$nanoda_ok" "$HOME"
+printf 'lean=%s\nlake=%s\nbwrap=%s\nbwrap_ok=%s\nbwrap_err=%s\nsandbox_exec=%s\nsandbox_exec_ok=%s\nsandbox_exec_err=%s\nrg=%s\nnanoda=%s\nhome=%s\n' \
+  "$lean_v" "$lake_v" "$bwrap_p" "$bwrap_ok" "$bwrap_err" "$sb_p" "$sb_ok" "$sb_err" "$rg_p" "$nanoda_ok" "$HOME"
 """
         try:
-            rc, out, err = self.run_bash(script, timeout=30)
+            rc, out, err = self.run_bash(script, args=[_SANDBOX_EXEC_PROFILE], timeout=30)
         except Exception as exc:
             return {
                 "ready": False,
@@ -535,6 +666,12 @@ printf 'lean=%s\nlake=%s\nbwrap=%s\nbwrap_ok=%s\nbwrap_err=%s\nrg=%s\nnanoda=%s\
 
         bwrap_usable = (info.get("bwrap_ok") == "1") if "bwrap_ok" in info else bool(info.get("bwrap"))
         bwrap_error = "" if bwrap_usable else info.get("bwrap_err", "")
+        sandbox_exec_usable = (
+            (info.get("sandbox_exec_ok") == "1")
+            if "sandbox_exec_ok" in info
+            else bool(info.get("sandbox_exec"))
+        )
+        sandbox_exec_error = "" if sandbox_exec_usable else info.get("sandbox_exec_err", "")
 
         payload: dict[str, Any] = {
             "ready": ready,
@@ -546,6 +683,8 @@ printf 'lean=%s\nlake=%s\nbwrap=%s\nbwrap_ok=%s\nbwrap_err=%s\nrg=%s\nnanoda=%s\
             "lake_version": info.get("lake", ""),
             "bwrap": bwrap_usable,
             "bwrap_error": bwrap_error,
+            "sandbox_exec": sandbox_exec_usable,
+            "sandbox_exec_error": sandbox_exec_error,
             "nanoda": nanoda_ok,
             "ripgrep": bool(info.get("rg")),
             "setup": setup,
@@ -563,7 +702,12 @@ printf 'lean=%s\nlake=%s\nbwrap=%s\nbwrap_ok=%s\nbwrap_err=%s\nrg=%s\nnanoda=%s\
         timeout: float = 30.0,
         max_output_chars: int = 16384,
     ) -> dict[str, Any]:
-        """Run a pure-Python math experiment inside a read-only, networkless bwrap sandbox."""
+        """Run a pure-Python math experiment inside a read-only, networkless sandbox.
+
+        Uses bwrap on Linux/WSL when namespaces are available, macOS sandbox-exec
+        (Seatbelt) when bwrap is absent or unusable, and falls back to a temporary
+        working directory subprocess otherwise.
+        """
         t0 = time.monotonic()
         clamped_timeout = max(1.0, min(float(timeout or 30.0), 120.0))
         ws_root = self.config.workspaces_root.rstrip("/")
@@ -571,6 +715,8 @@ printf 'lean=%s\nlake=%s\nbwrap=%s\nbwrap_ok=%s\nbwrap_err=%s\nrg=%s\nnanoda=%s\
         script = r"""
 set -u
 ws_root="$1"
+sb_profile="$2"
+host_tmpd="$3"
 case "$ws_root" in
   "~"*) ws_root="$HOME${ws_root#\~}" ;;
 esac
@@ -614,20 +760,55 @@ if [ "$use_bwrap" -eq 1 ]; then
     --setenv HOME /tmp \
     --setenv PYTHONDONTWRITEBYTECODE 1 \
     -- "$py" -
+fi
+if [ -n "$host_tmpd" ]; then
+  tmpd_real="$(cd "$host_tmpd" && pwd -P)"
+else
+  tmp_base="${TMPDIR:-/tmp}"
+  tmp_base="${tmp_base%/}"
+  [ -n "$tmp_base" ] && [ -d "$tmp_base" ] && [ -w "$tmp_base" ] || tmp_base="/tmp"
+  if ! tmpd="$(mktemp -d "$tmp_base/pf-math.XXXXXXXXXX")"; then
+    echo "failed to create temporary directory in $tmp_base" >&2
+    exit 1
+  fi
+  tmpd_real="$(cd "$tmpd" && pwd -P)"
+  trap 'cd / && chmod -R u+rwx "$tmpd_real" 2>/dev/null || true; rm -rf "$tmpd_real" 2>/dev/null || true' EXIT
+fi
+use_sandbox_exec=0
+if command -v sandbox-exec >/dev/null 2>&1; then
+  if sandbox-exec \
+    -D TMPDIR="$tmpd_real" \
+    -p "$sb_profile" \
+    /bin/sh -c : </dev/null >/dev/null 2>&1; then
+    use_sandbox_exec=1
+  fi
+fi
+if [ "$use_sandbox_exec" -eq 1 ]; then
+  printf '__PF_SANDBOX=sandbox-exec\n' >&2
+  cd "$tmpd_real"
+  HOME="$tmpd_real" TMPDIR="$tmpd_real" PYTHONDONTWRITEBYTECODE=1 \
+    sandbox-exec -D TMPDIR="$tmpd_real" -p "$sb_profile" "$py" -
 else
   printf '__PF_SANDBOX=subprocess\n' >&2
-  tmpd="$(mktemp -d)"
-  trap 'rm -rf "$tmpd"' EXIT
-  cd "$tmpd"
-  HOME="$tmpd" PYTHONDONTWRITEBYTECODE=1 "$py" -
+  cd "$tmpd_real"
+  HOME="$tmpd_real" TMPDIR="$tmpd_real" PYTHONDONTWRITEBYTECODE=1 "$py" -
 fi
 """
+        local_tmpd = ""
+        if self.mode == "local":
+            raw_tmp = os.environ.get("TMPDIR", "").rstrip("/")
+            if raw_tmp and os.path.isdir(raw_tmp) and os.access(raw_tmp, os.W_OK):
+                tmp_base = os.path.abspath(raw_tmp)
+            else:
+                tmp_base = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+            local_tmpd = os.path.realpath(tempfile.mkdtemp(prefix="pf-math.", dir=tmp_base))
         try:
             rc, out, err = self.run_bash(
                 script,
-                args=[ws_root],
+                args=[ws_root, _SANDBOX_EXEC_PROFILE, local_tmpd],
                 timeout=clamped_timeout,
                 stdin_text=code,
+                kill_process_group=True,
             )
             timed_out = False
         except subprocess.TimeoutExpired as exc:
@@ -635,11 +816,14 @@ fi
             out = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
             err = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
             timed_out = True
+        finally:
+            if local_tmpd:
+                _rmtree_force(local_tmpd)
 
         sandbox_mode = "unknown"
         err_lines: list[str] = []
         for line in err.splitlines():
-            if line.startswith("__PF_SANDBOX="):
+            if sandbox_mode == "unknown" and line.startswith("__PF_SANDBOX="):
                 sandbox_mode = line.split("=", 1)[1].strip()
             else:
                 err_lines.append(line)
