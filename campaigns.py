@@ -594,7 +594,7 @@ def build_round_prompt(project: dict[str, Any], campaign: dict[str, Any], round_
             lines.extend(
                 [
                     "**FIRST ACTION — Top-Down Bulk Blueprint Compilation:**",
-                    "- Translate the entire approved proof architecture into a clean multi-layer Lean 4 module tree (10–100+ modules if needed, from foundational definitions/leaves up to `src/Main.lean`) and compile ALL stub `.olean` interfaces upfront in ONE call using **`proof_compile_blueprint(project_id=..., modules=[...], main_code=...)`**!",
+                    "- Translate the entire approved proof architecture into a clean multi-layer Lean 4 module tree (10–100+ modules if needed, from foundational definitions/leaves up to `src/Main.lean`) and compile ALL stub `.olean` interfaces upfront in ONE call using **`proof_compile_blueprint(project_id=..., modules=[...], main_code=..., audit_stubs=true)`** (setting `audit_stubs=true` runs `lean_falsify` across new stubs to catch false/vacuous sublemmas before workers waste rounds on them)!",
                     "- Once `proof_compile_blueprint` succeeds, **EVERY layer compiles against its children's signatures immediately** — immediately unleash up to "
                     f"`{campaign['workers_per_round']}` parallel `delegate_task` workers proving independent modules across ALL layers simultaneously!",
                 ]
@@ -1278,6 +1278,9 @@ def _summarize_pending_tool_calls(raw_tool_calls: Any) -> Optional[dict[str, Any
     if name == "lean_check":
         rel = str(args.get("rel_path") or "")
         return {"action": f"Checking {_short_file(rel) or 'Lean code'} in LSP…", "target": rel}
+    if name == "lean_falsify":
+        rel = str(args.get("rel_path") or "")
+        return {"action": f"Probing {_short_file(rel) or 'Lean code'} for counterexamples & vacuity…", "target": rel}
     if name == "proof_submit_lemma":
         lem = str(args.get("lemma") or "")
         return {"action": f"Running lake build & axiom gate on {lem or 'lemma'}…", "target": lem}
