@@ -224,7 +224,7 @@ def test_math_python_sandbox_and_math_stack(pf_pkg):
     if not env.get("ready"):
         pytest.skip(f"Lean runner not ready: {env.get('error')}")
 
-    # 1. Verify sympy, numpy, mpmath, and z3 work cleanly inside bwrap.
+    # 1. Verify sympy, numpy, mpmath, and z3 work cleanly inside the sandbox.
     res = _json.loads(
         tools_mod._handle_math_python(
             {
@@ -240,11 +240,11 @@ def test_math_python_sandbox_and_math_stack(pf_pkg):
         )
     )
     assert res["ok"] is True, res
-    assert res["sandbox"] == "bwrap"
+    assert res["sandbox"] in ("bwrap", "sandbox-exec")
     assert "factor: (x - 1)*(x + 1)*(x**2 + 1)" in res["stdout"]
     assert "z3: 7" in res["stdout"]
 
-    # 2. Verify read-only filesystem inside bwrap (cannot write outside /tmp).
+    # 2. Verify read-only filesystem inside the sandbox (cannot write outside /tmp).
     ro_res = _json.loads(
         tools_mod._handle_math_python(
             {

@@ -1153,7 +1153,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
         {
             "name": "math_python",
             "description": (
-                "Run a sandboxed pure-Python mathematical experiment (read-only filesystem, network disabled via bwrap) "
+                "Run a sandboxed pure-Python mathematical experiment (read-only filesystem, network disabled via bwrap on Linux/WSL or sandbox-exec on macOS) "
                 "for numerical conjectures, counterexample searches, symbolic algebra, linear algebra, or SMT queries. "
                 "Uses sympy, numpy, mpmath, and z3 when installed in the runner's math venv, else Python stdlib. "
                 "Use this instead of execute_code or terminal python for all autonomous experiments."

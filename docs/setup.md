@@ -19,8 +19,13 @@ For Phase C paper compilation, install [`tectonic`](https://tectonic-typesetting
 
 ### Docker containers & Ubuntu 24.04 AppArmor (`bwrap`)
 
-`math_python` automatically falls back to a temporary-directory subprocess if `bwrap` is absent or
-cannot create namespaces, but `lake comparator` (`proof_verify`) requires a working `bwrap` sandbox.
+`math_python` uses `bwrap` on Linux/WSL, falls back to macOS `sandbox-exec` (Seatbelt) when
+available, and uses a temporary-directory subprocess only when neither sandbox is usable.
+On macOS, the Seatbelt profile also blocks LaunchServices/Mach IPC escapes (`lsopen`,
+`mach-lookup`, `appleevent-send`, `job-creation`), filesystem mounts, host process signals,
+`chflags`, and `/bin/launchctl`, so `multiprocessing.Manager`, `openpty`, and direct write opens
+of `/dev/stdout` or `/dev/stderr` are not permitted inside `math_python`.
+`lake comparator` (`proof_verify`) requires a working `bwrap` sandbox.
 
 When running Hermes inside a hardened Docker container on Ubuntu 24.04+
 (`kernel.apparmor_restrict_unprivileged_userns = 1`), `bwrap` can fail even when installed:
@@ -46,8 +51,10 @@ security_opt:
   - seccomp=unconfined
 ```
 
-You can verify `bwrap` inside the runner with `proof_status(include_environment=true)` — `bwrap`
-reports `true` only when namespace creation succeeds (otherwise `bwrap_error` shows the failure).
+You can verify sandbox availability inside the runner with `proof_status(include_environment=true)`:
+`bwrap` reports `true` only when namespace creation succeeds (otherwise `bwrap_error` shows the
+failure), and `sandbox_exec` reports `true` on macOS when `sandbox-exec` passes its probe
+(otherwise `sandbox_exec_error` shows the failure).
 
 ## 2. Optional `math_python` scientific environment
 
