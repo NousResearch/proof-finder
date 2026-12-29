@@ -31,6 +31,10 @@ _KERNEL_PATTERNS = [
     ("con-leche", re.compile(r"con-leche.*accepts", re.IGNORECASE)),
     ("con-ron", re.compile(r"con-ron.*accepts", re.IGNORECASE)),
 ]
+# How the log of a failed ``lake comparator`` ends. Its output buffer can still add one line after this one.
+_FAILED_STEP_RE = re.compile(r"^error: (.+) exited with (\d+)(?:\n.+)?\s*\Z", re.MULTILINE)
+# Exit codes (128 + signal) of a step that crashed or was killed.
+_CRASH_CODES = {134: "SIGABRT", 137: "SIGKILL, usually out of memory", 139: "SIGSEGV", 143: "SIGTERM"}
 
 
 _WORKSPACE_LOCKS_GUARD = threading.Lock()
@@ -990,6 +994,36 @@ def _parse_accepted_kernels(output: str) -> list[str]:
     return found
 
 
+def _no_verdict_note(exit_code: Optional[int], log_text: str) -> Optional[str]:
+    """Return a note when a finished comparator run crashed or could not start, else None.
+
+    ``lake comparator`` exits with 0 when it accepts, 1 when a step fails and 2 when it cannot start. It
+    prints ``<kernel> kernel rejected the solution`` for any non-zero exit of a kernel, so one killed by the
+    OOM killer reads like a rejection. Only the first step that failed gets its exit code logged, in the
+    ``error:`` line at the end. A ``lean`` killed during the build is missed, because that line then only
+    says ``Child exited with 1``.
+    """
+    if exit_code in (None, 0):
+        return None
+    step, code = "lake comparator", exit_code
+    if exit_code == 1:
+        failed = _FAILED_STEP_RE.search(log_text)
+        if not failed:
+            return None
+        step, code = failed.group(1), int(failed.group(2))
+        # The comparator sets LEAN_ABORT_ON_PANIC=1, and lean4lean panics on some proofs it rejects, so 134
+        # only counts as a crash for the two kernels written in Rust.
+        if code not in _CRASH_CODES or (code == 134 and step not in ("nanoda", "con-ron")):
+            return None
+    note = f"No verdict: {step} exited with {code}"
+    if code in _CRASH_CODES:
+        note += f" ({_CRASH_CODES[code]})"
+    rejected = " kernel rejected the solution"
+    if any(line.endswith(rejected) and line != step + rejected for line in log_text.splitlines()):
+        note += '. The log has no exit code for the "rejected" lines of other steps, which may be crashes too'
+    return f"[{note}. Check the log, then retry proof_verify.]"
+
+
 def _is_comparator_alive(runner: LeanRunner, log_path: str) -> Optional[bool]:
     """Return True if the detached comparator for ``log_path`` is still alive, False if gone, None if unknown.
 
@@ -1196,12 +1230,15 @@ def reconcile_running_verification(
     if has_exit_file:
         kernels = _parse_accepted_kernels(log_text)
         status = "accepted" if (exit_code == 0 and solution_ok) else "rejected"
+        no_verdict = _no_verdict_note(exit_code, log_text)
+        if no_verdict:
+            status = "error"
         finished = store.finish_verification(
             verification_id=running["id"],
             status=status,
             exit_code=exit_code,
             kernels=kernels,
-            output_tail=log_text[-6000:],
+            output_tail=f"{log_text[-5500:]}\n{no_verdict}".strip() if no_verdict else log_text[-6000:],
             db_path=db_path,
         )
         emit_event("verification.finished", {"project_id": project_id, "verification_id": running["id"]})

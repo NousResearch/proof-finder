@@ -2458,6 +2458,139 @@ def test_reconcile_requires_exit_file_and_zero_code_for_comparator_acceptance(pf
     assert store.get_project("cmp-gate", db_path=pf_db)["status"] == "verified"
 
 
+def _reconcile_finished_comparator(api, pf_db, tmp_path: Path, name: str, exit_text: str, log_text: str):
+    """Reconcile a comparator run that already wrote ``.exit``; return its row and why the campaign would pause."""
+    store = api._mod("store")
+    runner_mod = api._mod("runner")
+    store.reset_schema_cache()
+
+    log = tmp_path / name / "logs" / "comparator-paranoid-1.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(log_text, encoding="utf-8")
+    Path(f"{log}.exit").write_text(exit_text, encoding="utf-8")
+    store.create_project(
+        project_id=name,
+        title=name,
+        description="",
+        workspace_path=str(tmp_path / name),
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256="a" * 64,
+        theorem_names=[],
+        root_lemmas=[],
+        db_path=pf_db,
+    )
+    store.create_verification(
+        project_id=name,
+        mode="paranoid",
+        challenge_sha256="a" * 64,
+        solution_sha256="b" * 64,
+        log_path=str(log),
+        db_path=pf_db,
+    )
+    r = runner_mod.LeanRunner(runner_mod.RunnerConfig(mode="local"))
+    row = api._mod("lean_project").reconcile_running_verification(name, runner=r, db_path=pf_db)
+    detail = store.get_project_detail(name, db_path=pf_db)
+    return row, api._mod("campaigns").comparator_retry_stop_reason(detail)
+
+
+def test_reconcile_marks_comparator_run_without_verdict_as_error(pf_db, tmp_path: Path):
+    """A run that crashed, or that never started, is an error to retry and not a rejection."""
+    api = _load_api_module()
+    runs = {
+        # Every failed kernel prints "rejected", Lean's own included; only the first one's code is logged.
+        "killed": (
+            "1\n",
+            "nanoda kernel accepts the solution\n"
+            "con-leche kernel rejected the solution\n"
+            "con-ron kernel rejected the solution\n"
+            "Running Lean default kernel on solution\n"
+            "error: con-leche exited with 137\n"
+            "Lean default kernel rejected the solution\n",
+            "con-leche exited with 137 (SIGKILL",
+        ),
+        "stack-overflow": (
+            "1\n",
+            "nanoda kernel rejected the solution\n"
+            "Running Lean default kernel on solution\n"
+            "error: nanoda exited with 134\n"
+            "Lean default kernel accepts the solution\n",
+            "nanoda exited with 134 (SIGABRT",
+        ),
+        "failed-allocation": (
+            "1\n",
+            "con-ron kernel rejected the solution\n"
+            "Running Lean default kernel on solution\n"
+            "error: con-ron exited with 134\n"
+            "Lean default kernel accepts the solution\n",
+            "con-ron exited with 134 (SIGABRT",
+        ),
+        "export": (
+            "1\n",
+            "Building Main\nerror: Child exited with 139\nExporting #[...] from Main\n",
+            "Child exited with 139 (SIGSEGV",
+        ),
+        "comparator": ("143\n", "", "lake comparator exited with 143 (SIGTERM"),
+        "no-bwrap": (
+            "2\n",
+            "error: `lake comparator` needs `bwrap` to sandbox the code it checks, and it was not found.\n",
+            "lake comparator exited with 2.",
+        ),
+    }
+    for name, (exit_text, log_text, cause) in runs.items():
+        row, pause = _reconcile_finished_comparator(api, pf_db, tmp_path, name, exit_text, log_text)
+        assert row["status"] == "error", name
+        assert row["exit_code"] == int(exit_text), name
+        assert row["output_tail"].startswith(log_text or "[No verdict") and cause in row["output_tail"], name
+        assert ("other steps" in row["output_tail"]) == (name == "killed"), name
+        assert pause is None, name
+
+
+def test_reconcile_keeps_other_comparator_failures_rejected(pf_db, tmp_path: Path):
+    """Any other failed step stays rejected, whatever the solution printed before the comparator's own error."""
+    api = _load_api_module()
+    runs = {
+        "kernels": (
+            "nanoda kernel rejected the solution\n"
+            "con-leche kernel rejected the solution\n"
+            "Running Lean default kernel on solution\n"
+            "error: nanoda exited with 101\n"
+            "Lean default kernel rejected the solution\n"
+        ),
+        "declined": (
+            "con-ron kernel rejected the solution\n"
+            "Running Lean default kernel on solution\n"
+            "error: con-ron exited with 2\n"
+            "Lean default kernel accepts the solution\n"
+        ),
+        # With LEAN_ABORT_ON_PANIC=1, lean4lean panics and aborts on some proofs it rejects.
+        "lean4lean": (
+            "lean4lean kernel rejected the solution\n"
+            "con-ron kernel rejected the solution\n"
+            "Running Lean default kernel on solution\n"
+            "error: lean4lean exited with 134\n"
+            "Lean default kernel rejected the solution\n"
+        ),
+        # A solution can fake that line while it builds, or in the name of an axiom, but not at the end.
+        "axiom": (
+            "Building Main\n"
+            "info: src/Main.lean:1:0: printed by #eval\n"
+            "error: fake exited with 137\n"
+            "Build completed successfully (3 jobs).\n"
+            "error: Illegal axiom detected: '\u00aba\n"
+            "error: con-leche exited with 137\n"
+            "b\u00bb'\n"
+            "Exporting #[...] from Main\n"
+        ),
+        "empty-log": "",
+    }
+    for name, log_text in runs.items():
+        row, pause = _reconcile_finished_comparator(api, pf_db, tmp_path, name, "1\n", log_text)
+        assert row["status"] == "rejected", name
+        assert row["output_tail"] == log_text, name
+        assert pause is not None and "rejected" in pause, name
+
+
 def test_parse_print_axioms_anchored_to_target_declaration():
     """parse_print_axioms ignores stray warnings/other decls and never lets an empty match mask sorryAx."""
     api = _load_api_module()
