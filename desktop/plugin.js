@@ -4292,7 +4292,7 @@ function LiveActivityPanel({ project, activity, logData }) {
   const filteredEvents = useMemo(() => {
     if (filter === 'all') return rawEvents
     if (filter === 'proved') return rawEvents.filter(e => e.kind === 'proved' || e.kind === 'decomposed')
-    if (filter === 'lean') return rawEvents.filter(e => e.kind === 'lean_check' || e.kind === 'lean_goal')
+    if (filter === 'lean') return rawEvents.filter(e => e.kind === 'lean_check' || e.kind === 'lean_goal' || e.kind === 'lean_falsify')
     if (filter === 'issues') return rawEvents.filter(e => e.tone === 'bad' || e.kind === 'attempt')
     return rawEvents
   }, [rawEvents, filter])

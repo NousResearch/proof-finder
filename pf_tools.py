@@ -10,6 +10,7 @@ import threading
 from typing import Any
 
 from .events import emit_event
+from .falsify import FalsifyConfig, falsify_code, falsify_project_modules, format_audit_summary
 from .lean_lsp import get_lsp_pool
 from .lean_project import (
     _validate_src_rel_path,
@@ -73,6 +74,7 @@ def _handle_propose_challenge(args: dict[str, Any], **kwargs: Any) -> str:
 
         compiles = False
         sorry_count = 0
+        sanity_audit: dict[str, Any] | None = None
         if not args.get("skip_check", False):
             runner = LeanRunner(load_runner_config())
             template = runner.detect_mathlib_template()
@@ -91,6 +93,36 @@ def _handle_propose_challenge(args: dict[str, Any], **kwargs: Any) -> str:
                 )
             compiles = True
             sorry_count = int(chk.get("sorry_count") or 0)
+            if not args.get("skip_falsify", False):
+                try:
+                    sanity_audit = falsify_code(
+                        sess,
+                        challenge_code,
+                        theorem_names=resolved_names,
+                        config=FalsifyConfig.from_args(args),
+                        timeout=float(runner.config.default_timeout_seconds),
+                    )
+                except Exception as exc:
+                    logger.warning("Phase 0 lean_falsify audit skipped due to probe error: %s", exc)
+                    sanity_audit = {"error": str(exc)}
+                if (
+                    sanity_audit
+                    and sanity_audit.get("blocking_findings")
+                    and not args.get("allow_falsify_warnings", False)
+                ):
+                    return _ok(
+                        {
+                            "proposed": False,
+                            "error": (
+                                f"Proposed Challenge.lean failed automated sanity audit ({sanity_audit['summary']}). "
+                                "Fix the statement or pass allow_falsify_warnings=true if intentionally proposing a disproof target."
+                            ),
+                            "sanity_audit": sanity_audit,
+                        }
+                    )
+                if sanity_audit and sanity_audit.get("summary"):
+                    auto_line = format_audit_summary(sanity_audit)
+                    checks_summary = f"{checks_summary}\n{auto_line}".strip() if checks_summary else auto_line
         else:
             compiles = True
             sorry_count = challenge_code.count("sorry")
@@ -109,17 +141,18 @@ def _handle_propose_challenge(args: dict[str, Any], **kwargs: Any) -> str:
         )
         emit_event("draft.proposed", {"draft_id": draft["id"], "slug": draft["slug"]})
         directive = f'::proof-draft{{id="{draft["id"]}"}}'
-        return _ok(
-            {
-                "proposed": True,
-                "draft": draft,
-                "directive": directive,
-                "next_step": (
-                    f"Include `{directive}` on its own paragraph in your reply so the user gets an interactive "
-                    "card to review, optionally edit, lock Challenge.lean, and launch proving with one click."
-                ),
-            }
-        )
+        payload: dict[str, Any] = {
+            "proposed": True,
+            "draft": draft,
+            "directive": directive,
+            "next_step": (
+                f"Include `{directive}` on its own paragraph in your reply so the user gets an interactive "
+                "card to review, optionally edit, lock Challenge.lean, and launch proving with one click."
+            ),
+        }
+        if sanity_audit is not None:
+            payload["sanity_audit"] = sanity_audit
+        return _ok(payload)
     except Exception as exc:
         return _err(str(exc))
 
@@ -479,6 +512,59 @@ def _handle_lean_attempts(args: dict[str, Any], **kwargs: Any) -> str:
         return _err(str(exc))
 
 
+def _handle_lean_falsify(args: dict[str, Any], **kwargs: Any) -> str:
+    try:
+        runner = LeanRunner(load_runner_config())
+        pid = str(args.get("project_id") or "").strip()
+        code = args.get("code")
+        if pid:
+            proj = store.get_project(pid)
+            if not proj:
+                return _err(f"Project {pid!r} not found.")
+            ws = proj["workspace_path"].rstrip("/")
+            raw_rel = str(args.get("rel_path") or "src/Main.lean").strip()
+            rel_path = _validate_readable_rel_path(raw_rel)
+            if rel_path != "Challenge.lean" and not (rel_path.startswith("src/") and rel_path.endswith(".lean")):
+                return _err(f"lean_falsify only audits Challenge.lean or src/*.lean files (got {rel_path!r}).")
+            if code is None:
+                code = runner.read_text(f"{ws}/{rel_path}")
+            is_scratch = False
+        else:
+            if code is None:
+                return _err("`code` is required when calling lean_falsify without project_id (scratch mode).")
+            template = runner.detect_mathlib_template()
+            if not template:
+                return _err(
+                    "Mathlib base workspace is not initialized yet. Open Proofs -> Setup Mathlib "
+                    "(or configure mathlib_template_dir)."
+                )
+            ws = template.rstrip("/")
+            rel_path = "src/Scratch.lean"
+            is_scratch = True
+
+        timeout = float(args.get("timeout_seconds") or runner.config.default_timeout_seconds)
+        cfg = FalsifyConfig.from_args(args)
+        raw_names = args.get("theorem_names")
+        if raw_names is not None and (
+            not isinstance(raw_names, list) or not all(isinstance(n, str) for n in raw_names)
+        ):
+            return _err("`theorem_names` must be a list of Lean declaration names.")
+
+        sess = get_lsp_pool().get(ws, runner=runner)
+        result = falsify_code(
+            sess,
+            str(code),
+            theorem_names=raw_names,
+            config=cfg,
+            timeout=timeout,
+        )
+        result["rel_path"] = rel_path
+        result["scratch"] = is_scratch
+        return _ok(result)
+    except Exception as exc:
+        return _err(str(exc))
+
+
 def _handle_lean_search(args: dict[str, Any], **kwargs: Any) -> str:
     try:
         runner = LeanRunner(load_runner_config())
@@ -579,8 +665,30 @@ def _handle_decompose(args: dict[str, Any], **kwargs: Any) -> str:
             sublemmas=sub_copies,
             parent_code=str(parent_code) if parent_code is not None else None,
         )
+        stub_audit = None
+        if args.get("audit_stubs", False):
+            stub_paths = [str(s.get("module_path") or "") for s in sub_copies if s.get("module_path")]
+            if stub_paths:
+                try:
+                    stub_audit = falsify_project_modules(
+                        proj,
+                        stub_paths,
+                        runner=runner,
+                        config=FalsifyConfig.from_args(args),
+                    )
+                except Exception as exc:
+                    logger.warning("Decomposition stub audit failed: %s", exc)
+                    stub_audit = {"error": str(exc)}
         emit_event("dag.updated", {"project_id": pid})
-        return _ok({"decomposed": True, "sublemmas": created, "stubs": stubs_info, "skeleton_check": check_result})
+        payload: dict[str, Any] = {
+            "decomposed": True,
+            "sublemmas": created,
+            "stubs": stubs_info,
+            "skeleton_check": check_result,
+        }
+        if stub_audit is not None:
+            payload["stub_audit"] = stub_audit
+        return _ok(payload)
     except Exception as exc:
         return _err(str(exc))
 
@@ -656,6 +764,19 @@ def _handle_compile_blueprint(args: dict[str, Any], **kwargs: Any) -> str:
             modules=modules,
             main_code=str(args["main_code"]) if args.get("main_code") is not None else None,
         )
+        if res.get("compiled") and args.get("audit_stubs", False):
+            proj = store.get_project(pid)
+            stub_paths = [p for p in (res.get("written_files") or []) if p != "src/Main.lean"]
+            if proj and stub_paths:
+                try:
+                    res["stub_audit"] = falsify_project_modules(
+                        proj,
+                        stub_paths,
+                        config=FalsifyConfig.from_args(args),
+                    )
+                except Exception as exc:
+                    logger.warning("Blueprint stub audit failed: %s", exc)
+                    res["stub_audit"] = {"error": str(exc)}
         return _ok(res)
     except Exception as exc:
         return _err(str(exc))
@@ -727,6 +848,14 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "Optional explicit target theorem names; inferred from Challenge.lean when omitted.",
+                    },
+                    "skip_falsify": {
+                        "type": "boolean",
+                        "description": "Skip automated lean_falsify vacuity/counterexample audit (default false).",
+                    },
+                    "allow_falsify_warnings": {
+                        "type": "boolean",
+                        "description": "Allow proposing a draft even if lean_falsify flags a counterexample, refutation, or vacuity (default false).",
                     },
                 },
                 "required": ["slug", "challenge_code", "plain_english"],
@@ -886,6 +1015,39 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
         _handle_lean_attempts,
     ),
     (
+        "lean_falsify",
+        {
+            "name": "lean_falsify",
+            "description": (
+                "Run automated counterexample search (`plausible`), vacuity auditing (proving hypotheses/domain imply False, "
+                "plus duality witness search confirming hypothesis satisfiability even on undecidable conclusions), kernel "
+                "refutation (`¬ T`), and triviality checks in memory inside the warm Lean LSP without modifying files on disk. "
+                "Omit project_id (and pass code) for Phase 0 scratch mode."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string", "description": "Optional project slug (omit for scratch mode)."},
+                    "rel_path": {"type": "string", "description": "Readable workspace path when code is omitted (e.g. 'Challenge.lean', 'src/Main.lean', 'src/Lemmas/Foo.lean')."},
+                    "code": {"type": "string", "description": "Lean source to audit (required in scratch mode; reads rel_path if omitted in project mode)."},
+                    "theorem_names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional target theorem names; inferred from code when omitted.",
+                    },
+                    "num_instances": {"type": "integer", "description": "Number of Plausible test instances per theorem (default 100, max 1000)."},
+                    "max_size": {"type": "integer", "description": "Maximum Plausible sample size (default 100, max 1000)."},
+                    "num_retries": {"type": "integer", "description": "Max Plausible precondition retries per instance (default 10, max 100)."},
+                    "seed": {"type": "integer", "description": "Optional deterministic RNG seed for reproducible counterexamples."},
+                    "check_vacuity": {"type": "boolean", "description": "Check whether hypotheses/domain imply False and seek a satisfiability witness when needed (default true)."},
+                    "check_trivial": {"type": "boolean", "description": "Check whether theorems close immediately with fast core tactics (default true)."},
+                    "timeout_seconds": {"type": "number", "description": "Optional timeout override."},
+                },
+            },
+        },
+        _handle_lean_falsify,
+    ),
+    (
         "lean_search",
         {
             "name": "lean_search",
@@ -966,6 +1128,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                     },
                     "parent_code": {"type": "string", "description": "Optional compiling parent skeleton referencing the sub-lemmas."},
                     "check_skeleton": {"type": "boolean", "description": "Compile-check parent_code via warm LSP first (default true)."},
+                    "audit_stubs": {"type": "boolean", "description": "Run lean_falsify across the created sublemma stubs to catch false or vacuous statements before workers try to prove them (default false)."},
                 },
                 "required": ["project_id", "parent_lemma", "sublemmas"],
             },
@@ -1101,6 +1264,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                         },
                     },
                     "main_code": {"type": "string", "description": "Optional full src/Main.lean importing the top blueprint modules and proving the challenge theorem."},
+                    "audit_stubs": {"type": "boolean", "description": "Run lean_falsify across written blueprint stubs (up to 25 modules) to catch false, vacuous, or 1-line trivial sublemmas before dispatching workers (default false)."},
                 },
                 "required": ["project_id", "modules"],
             },
